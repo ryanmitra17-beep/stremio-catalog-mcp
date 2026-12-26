@@ -145,6 +145,14 @@ func serverFor(rt Runtime) *mcp.Server {
 			return nil, view, err
 		})
 
+	if bridgeMode() {
+		mcp.AddTool(s, catalogTool("curator_initial_xperience_layout", "Preview the fixed Xperience-first layout approved by the account owner. Apply only with exact preview fingerprint; one guarded write. No arbitrary edits."),
+			func(ctx context.Context, _ *mcp.CallToolRequest, input InitialXperienceInput) (*mcp.CallToolResult, HomeUpdateResult, error) {
+				result, err := rt.initialXperienceLayout(ctx, input)
+				return nil, result, err
+			})
+	}
+
 	mcp.AddTool(s, catalogTool("home_layout_update", "Batch Home row visibility/order and installed add-on order. Use IDs from home_layout_get; row moves stay within their add-on. dry_run previews without writing. Preserves streaming add-ons and backs up account state."),
 		func(ctx context.Context, _ *mcp.CallToolRequest, input stremio.HomeUpdateInput) (*mcp.CallToolResult, HomeUpdateResult, error) {
 			if bridgeMode() && !input.DryRun {
