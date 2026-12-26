@@ -2,7 +2,14 @@ package server
 
 import (
 	"net/http"
-	"crypto/subtle"
+	"bytes"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"io"
+	"strconv"
+	"time"
 	"os"
 	"strings"
 	"sync"
@@ -52,20 +59,48 @@ func verifier() (*keymaster.Verifier, error) {
 // token for this server on every MCP request. Missing or invalid configuration
 // fails closed.
 func protected(w http.ResponseWriter, r *http.Request, next http.Handler) {
-	// Dedicated private Sites-to-backend access. Never accept credentials in URLs.
-	if token, configured := os.LookupEnv("CURATOR_BRIDGE_TOKEN"); configured {
-		if len(token) < 64 {
+	// Signed requests from the private Sites bridge. Only the public key is
+	// deployed here; no private authentication key is copied to Vercel.
+	if encodedKey, configured := os.LookupEnv("CURATOR_BRIDGE_PUBLIC_KEY"); configured {
+		rawKey, err := base64.StdEncoding.DecodeString(encodedKey)
+		if err != nil {
 			http.Error(w, "MCP endpoint not configured", http.StatusServiceUnavailable)
 			return
 		}
-		if r.URL.Query().Get("keymaster") != "" || strings.HasPrefix(r.URL.Path, "/.well-known/") {
-			http.NotFound(w, r)
+		parsed, err := x509.ParsePKIXPublicKey(rawKey)
+		publicKey, ok := parsed.(ed25519.PublicKey)
+		if err != nil || !ok {
+			http.Error(w, "MCP endpoint not configured", http.StatusServiceUnavailable)
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+		if r.Method != http.MethodPost || r.URL.RawQuery != "" {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
+		timestamp := r.Header.Get("X-Curator-Timestamp")
+		unixTime, err := strconv.ParseInt(timestamp, 10, 64)
+		if err != nil || time.Since(time.Unix(unixTime, 0)) > time.Minute || time.Until(time.Unix(unixTime, 0)) > time.Minute {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		sig, err := base64.StdEncoding.DecodeString(r.Header.Get("X-Curator-Signature"))
+		if err != nil || len(sig) != ed25519.SignatureSize {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		if err != nil {
+			http.Error(w, "Request too large or invalid", http.StatusBadRequest)
+			return
+		}
+		_ = r.Body.Close()
+		digest := sha256.Sum256(body)
+		message := []byte("CURATOR/1\n"+timestamp+"\n"+base64.StdEncoding.EncodeToString(digest[:]))
+		if !ed25519.Verify(publicKey, message, sig) {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
 		next.ServeHTTP(w, r)
 		return
 	}
