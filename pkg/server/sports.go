@@ -39,13 +39,13 @@ type sportsReport struct { Mode string `json:"mode"`; Decision string `json:"dec
 // QStash documents HS256, Upstash issuer, exact destination URL, times, and
 // base64url SHA256 body. Neither the JWT nor signing keys are returned/logged.
 func validSportsSignature(jwt string, body []byte, now time.Time, keys ...string) bool {
- if len(jwt)>8192 { return false }; parts:= strings.Split(jwt,"."); if len(parts)!=3 { return false }
- dec:=base64.RawURLEncoding; h,e:=dec.DecodeString(parts[0]); if e!=nil{return false}; var header struct{Alg string `json:"alg"`}; if json.Unmarshal(h,&header)!=nil || header.Alg!="HS256" {return false}
- sig,e:=dec.DecodeString(parts[2]); if e!=nil || len(sig)!=sha256.Size{return false}; valid:=false
- for _,key:=range keys { if len(key)<16 {continue}; mac:=hmac.New(sha256.New,[]byte(key)); mac.Write([]byte(parts[0]+"."+parts[1])); if hmac.Equal(sig,mac.Sum(nil)){valid=true} }; if !valid{return false}
- raw,e:=dec.DecodeString(parts[1]); if e!=nil{return false}; var claims struct { Iss string `json:"iss"`; Sub string `json:"sub"`; Exp int64 `json:"exp"`; Nbf int64 `json:"nbf"`; Iat int64 `json:"iat"`; Body string `json:"body"` }; if json.Unmarshal(raw,&claims)!=nil{return false}
- if claims.Iss!="Upstash" || claims.Sub!=sportsDestination || claims.Exp<=now.Unix() || claims.Nbf<=0 || claims.Nbf>now.Unix()+15 || claims.Iat<=0 || claims.Iat>now.Unix()+15 || claims.Exp-claims.Iat>600 {return false}
- sum:=sha256.Sum256(body); want:=dec.EncodeToString(sum[:]); return hmac.Equal([]byte(strings.TrimRight(claims.Body,"=")),[]byte(want))
+ if len(jwt)>8192 { fmt.Fprintln(os.Stderr,"sports signature: oversized"); return false }; parts:= strings.Split(jwt,"."); if len(parts)!=3 { fmt.Fprintln(os.Stderr,"sports signature: missing or malformed"); return false }
+ dec:=base64.RawURLEncoding; h,e:=dec.DecodeString(parts[0]); if e!=nil{fmt.Fprintln(os.Stderr,"sports signature: header encoding");return false}; var header struct{Alg string `json:"alg"`}; if json.Unmarshal(h,&header)!=nil || header.Alg!="HS256" {fmt.Fprintln(os.Stderr,"sports signature: algorithm");return false}
+ sig,e:=dec.DecodeString(parts[2]); if e!=nil || len(sig)!=sha256.Size{fmt.Fprintln(os.Stderr,"sports signature: signature encoding");return false}; valid:=false
+ for _,key:=range keys { if len(key)<16 {continue}; mac:=hmac.New(sha256.New,[]byte(key)); mac.Write([]byte(parts[0]+"."+parts[1])); if hmac.Equal(sig,mac.Sum(nil)){valid=true} }; if !valid{fmt.Fprintln(os.Stderr,"sports signature: MAC mismatch or missing keys");return false}
+ raw,e:=dec.DecodeString(parts[1]); if e!=nil{fmt.Fprintln(os.Stderr,"sports signature: payload encoding");return false}; var claims struct { Iss string `json:"iss"`; Sub string `json:"sub"`; Exp int64 `json:"exp"`; Nbf int64 `json:"nbf"`; Iat int64 `json:"iat"`; Body string `json:"body"` }; if json.Unmarshal(raw,&claims)!=nil{fmt.Fprintln(os.Stderr,"sports signature: payload parsing");return false}
+ if claims.Iss!="Upstash" {fmt.Fprintln(os.Stderr,"sports signature: issuer mismatch");return false}; if claims.Sub!=sportsDestination {fmt.Fprintln(os.Stderr,"sports signature: destination mismatch");return false}; if claims.Exp<=now.Unix() || claims.Nbf<=0 || claims.Nbf>now.Unix()+15 || claims.Iat<=0 || claims.Iat>now.Unix()+15 || claims.Exp-claims.Iat>600 {fmt.Fprintln(os.Stderr,"sports signature: timing invalid");return false}
+ sum:=sha256.Sum256(body); want:=dec.EncodeToString(sum[:]); ok:=hmac.Equal([]byte(strings.TrimRight(claims.Body,"=")),[]byte(want)); if !ok {fmt.Fprintln(os.Stderr,"sports signature: body mismatch")}; return ok
 }
 
 func SportsHandler(w http.ResponseWriter,r *http.Request) {
