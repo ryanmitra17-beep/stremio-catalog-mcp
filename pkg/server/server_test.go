@@ -51,13 +51,7 @@ func TestMCPToolAnnotations(t *testing.T) {
 		}
 		delete(expected, tool.Name)
 		t.Run(tool.Name, func(t *testing.T) {
-			var readOnly bool
-			if err := json.Unmarshal(tool.Annotations["readOnlyHint"], &readOnly); err != nil || !readOnly {
-				t.Fatalf("tool %q must advertise readOnlyHint=true: %s (error: %v)", tool.Name, tool.Annotations["readOnlyHint"], err)
-			}
-			if string(tool.Annotations["openWorldHint"]) != "false" || string(tool.Annotations["destructiveHint"]) != "false" {
-				t.Fatalf("tool %q must set openWorldHint and destructiveHint to false: %v", tool.Name, tool.Annotations)
-			}
+			assertCuratorAnnotations(t, tool.Name, tool.Annotations)
 			if tool.Name == "home_layout_update" || tool.Name == "catalogs_update" || tool.Name == "catalogs_get" || tool.Name == "watch_history" {
 				var input struct {
 					Properties map[string]json.RawMessage `json:"properties"`
@@ -142,12 +136,7 @@ func TestOptionalTVToolsRequireExplicitFlag(t *testing.T) {
 					t.Fatalf("duplicate tool %s", tool.Name)
 				}
 				actual[tool.Name] = true
-				if string(tool.Annotations["readOnlyHint"]) != "true" {
-					t.Errorf("%s missing readonly hint", tool.Name)
-				}
-				if string(tool.Annotations["openWorldHint"]) != "false" || string(tool.Annotations["destructiveHint"]) != "false" {
-					t.Errorf("%s must set openWorldHint and destructiveHint to false", tool.Name)
-				}
+				assertCuratorAnnotations(t, tool.Name, tool.Annotations)
 				if strings.HasPrefix(tool.Name, "tv_") {
 					if tool.Name != "tv_open_title" {
 						t.Errorf("unexpected TV MCP tool %s", tool.Name)
@@ -240,8 +229,8 @@ func TestOptionalTitleLookupToolRequiresTMDBCredential(t *testing.T) {
 				if string(tool.Annotations["readOnlyHint"]) != "true" {
 					t.Error("IMDb lookup must be read-only")
 				}
-				if string(tool.Annotations["openWorldHint"]) != "false" {
-					t.Error("IMDb lookup must set openWorldHint to false")
+				if string(tool.Annotations["openWorldHint"]) != "true" {
+					t.Error("IMDb lookup must acknowledge external calls")
 				}
 				if len(tool.InputSchema.Properties) != 1 || len(tool.InputSchema.Properties["titles"]) == 0 {
 					t.Errorf("title lookup should only request titles: %v", tool.InputSchema.Properties)
@@ -320,4 +309,37 @@ func TestMCPStatelessHandshakeAndCatalogTools(t *testing.T) {
 			}
 		})
 	}
+}
+
+func assertCuratorAnnotations(t *testing.T, name string, annotations map[string]json.RawMessage) {
+	t.Helper()
+	wantReadOnly := name == "catalogs_get" || name == "home_layout_get" || name == "title_lookup"
+	readOnly := string(annotations["readOnlyHint"]) == "true"
+	if readOnly != wantReadOnly || string(annotations["openWorldHint"]) != "true" ||
+		(string(annotations["destructiveHint"]) == "true") == wantReadOnly {
+		t.Errorf("incorrect safety annotations for %s: %v", name, annotations)
+	}
+}
+
+func TestCuratorBridgeAuthorization(t *testing.T) {
+	token := strings.Repeat("x", 64)
+	t.Setenv("CURATOR_BRIDGE_TOKEN", token)
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {w.WriteHeader(http.StatusNoContent)})
+	for _, tc := range []struct{ header, url string; want int }{
+		{"", "/mcp", http.StatusUnauthorized},
+		{"Bearer wrong", "/mcp", http.StatusUnauthorized},
+		{"Bearer "+token, "/mcp", http.StatusNoContent},
+		{"", "/mcp?key="+token, http.StatusUnauthorized},
+		{"Bearer "+token, "/.well-known/oauth-protected-resource", http.StatusNotFound},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.url, nil)
+		req.Header.Set("Authorization", tc.header)
+		w := httptest.NewRecorder()
+		protected(w, req, next)
+		if w.Code != tc.want {t.Errorf("got HTTP %d, wanted %d", w.Code, tc.want)}
+	}
+	t.Setenv("CURATOR_BRIDGE_TOKEN", "too-short")
+	w := httptest.NewRecorder()
+	protected(w, httptest.NewRequest(http.MethodPost, "/mcp", nil), next)
+	if w.Code != http.StatusServiceUnavailable {t.Error("invalid secret configuration did not fail closed")}
 }
