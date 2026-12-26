@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"time"
 
@@ -88,6 +89,17 @@ func (rt Runtime) sync(ctx context.Context) SyncStatus {
 
 func makeServer() *mcp.Server { return serverFor(runtimeFromEnv()) }
 
+func bridgeMode() bool {
+	_, ok := os.LookupEnv("CURATOR_BRIDGE_TOKEN")
+	return ok
+}
+
+func annotationsFor(name string) *mcp.ToolAnnotations {
+	readOnly := name == "catalogs_get" || name == "home_layout_get" || name == "title_lookup"
+	destructive, openWorld := !readOnly, true
+	return &mcp.ToolAnnotations{ReadOnlyHint: readOnly, DestructiveHint: &destructive, OpenWorldHint: &openWorld}
+}
+
 // catalogTool centralizes the MCP metadata contract. These annotations are
 // advisory discovery hints, not authorization controls: catalog write tools
 // still modify state and require keymaster OAuth.
@@ -95,7 +107,7 @@ func catalogTool(name, description string) *mcp.Tool {
 	return &mcp.Tool{
 		Name:        name,
 		Description: description,
-		Annotations: toolAnnotations(),
+		Annotations: annotationsFor(name),
 	}
 }
 
@@ -111,12 +123,18 @@ func serverFor(rt Runtime) *mcp.Server {
 
 	mcp.AddTool(s, catalogTool("catalogs_get", "Read custom catalog rows. Default: compact summaries. row_id returns one row's ordered titles/posters; include_titles reads all titles; include_install_url returns the private add-on URL only when requested. Use home_layout_get for other add-ons' rows."),
 		func(ctx context.Context, _ *mcp.CallToolRequest, input CatalogsGetInput) (*mcp.CallToolResult, CatalogsGetResult, error) {
+			if bridgeMode() && input.IncludeInstallURL {
+				return nil, CatalogsGetResult{}, errors.New("Private install URL is not exposed through the Curator bridge")
+			}
 			result, err := rt.catalogsGet(ctx, input)
 			return nil, result, err
 		})
 
 	mcp.AddTool(s, catalogTool("catalogs_update", "Batch create/edit/delete/sync custom catalog rows with changes[]. Edits support names, add_titles, remove_title_ids, replace_titles (empty clears), and move_titles. dry_run previews; expected_revision rejects conflicts; request_id deduplicates retries. Returns saved rows, posters, and sync status."),
 		func(ctx context.Context, _ *mcp.CallToolRequest, input catalog.BatchInput) (*mcp.CallToolResult, CatalogsUpdateResult, error) {
+			if bridgeMode() && !input.DryRun {
+				return nil, CatalogsUpdateResult{}, errors.New("Live catalogue writes are disabled; use dry_run")
+			}
 			result, err := rt.catalogsUpdate(ctx, input)
 			return nil, result, err
 		})
@@ -129,16 +147,22 @@ func serverFor(rt Runtime) *mcp.Server {
 
 	mcp.AddTool(s, catalogTool("home_layout_update", "Batch Home row visibility/order and installed add-on order. Use IDs from home_layout_get; row moves stay within their add-on. dry_run previews without writing. Preserves streaming add-ons and backs up account state."),
 		func(ctx context.Context, _ *mcp.CallToolRequest, input stremio.HomeUpdateInput) (*mcp.CallToolResult, HomeUpdateResult, error) {
+			if bridgeMode() && !input.DryRun {
+				return nil, HomeUpdateResult{}, errors.New("Live home layout writes are disabled; use dry_run")
+			}
 			result, err := rt.homeLayoutUpdate(ctx, input)
 			return nil, result, err
 		})
 
 	mcp.AddTool(s, catalogTool("watch_history", "Read or update synced Stremio watch history using IMDb tt... IDs only (never title queries). get (default): recent items or one title with spoiler boundary; check: 1–50 imdb_ids in one read, returning watched/partially_watched/not_watched/unverified. Partially watched series include exact watched episode numbers; fully watched titles omit episode lists. Missing records do not prove never watched. mark_watched marks a movie or all released regular series episodes; mark_unwatched clears a title's playback state but retains Stremio's sync tombstone. Supply both season and episodes to edit specific episodes; other titles stay untouched."),
 		func(ctx context.Context, _ *mcp.CallToolRequest, input WatchHistoryInput) (*mcp.CallToolResult, WatchHistoryResult, error) {
+			if bridgeMode() && input.Action != "" && input.Action != "get" && input.Action != "check" {
+				return nil, WatchHistoryResult{}, errors.New("Watch history writes are disabled")
+			}
 			result, err := rt.watchHistory(ctx, input)
 			return nil, result, err
 		})
-	if rt.TV != nil {
+	if rt.TV != nil && !bridgeMode() {
 		mcp.AddTool(s, catalogTool("tv_open_title", "Open an IMDb movie or series details page on the paired TV, without autoplay. Provide media_type and imdb_id; to select a series episode, also provide season (0 for specials) and episode (1+). Omit both for the series overview. Returns TV receipt status, not proof the screen changed."),
 			func(ctx context.Context, _ *mcp.CallToolRequest, input tvremote.OpenInput) (*mcp.CallToolResult, tvremote.OpenResult, error) {
 				output, err := rt.TV.OpenTitle(ctx, input)
@@ -153,13 +177,4 @@ func serverFor(rt Runtime) *mcp.Server {
 			})
 	}
 	return s
-}
-
-// toolAnnotations marks a tool read-only, non-destructive and closed-world.
-// MCP treats an omitted destructiveHint or openWorldHint as true, so both are
-// set to false explicitly. The hints are client discovery metadata, not
-// permissions.
-func toolAnnotations() *mcp.ToolAnnotations {
-	destructive, openWorld := false, false
-	return &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: &destructive, OpenWorldHint: &openWorld}
 }
