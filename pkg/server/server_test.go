@@ -2,6 +2,13 @@ package server
 
 import (
 	"encoding/json"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"strconv"
+	"time"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -322,24 +329,32 @@ func assertCuratorAnnotations(t *testing.T, name string, annotations map[string]
 }
 
 func TestCuratorBridgeAuthorization(t *testing.T) {
-	token := strings.Repeat("x", 64)
-	t.Setenv("CURATOR_BRIDGE_TOKEN", token)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {t.Fatal(err)}
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {t.Fatal(err)}
+	t.Setenv("CURATOR_BRIDGE_PUBLIC_KEY", base64.StdEncoding.EncodeToString(der))
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {w.WriteHeader(http.StatusNoContent)})
-	for _, tc := range []struct{ header, url string; want int }{
-		{"", "/mcp", http.StatusUnauthorized},
-		{"Bearer wrong", "/mcp", http.StatusUnauthorized},
-		{"Bearer "+token, "/mcp", http.StatusNoContent},
-		{"", "/mcp?key="+token, http.StatusUnauthorized},
-		{"Bearer "+token, "/.well-known/oauth-protected-resource", http.StatusNotFound},
+	body := "{}"
+	ts := strconv.FormatInt(time.Now().Unix(),10)
+	digest := sha256.Sum256([]byte(body))
+	signature := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte("CURATOR/1\n"+ts+"\n"+base64.StdEncoding.EncodeToString(digest[:]))))
+	for _, tc := range []struct{ signature, timestamp, url, body string; want int }{
+		{"", ts, "/mcp", body, http.StatusUnauthorized},
+		{signature, ts, "/mcp", body, http.StatusNoContent},
+		{signature, ts, "/mcp", "{\"tampered\":true}", http.StatusUnauthorized},
+		{signature, "1", "/mcp", body, http.StatusUnauthorized},
+		{signature, ts, "/mcp?key=bad", body, http.StatusUnauthorized},
 	} {
-		req := httptest.NewRequest(http.MethodPost, tc.url, nil)
-		req.Header.Set("Authorization", tc.header)
+		req := httptest.NewRequest(http.MethodPost, tc.url, strings.NewReader(tc.body))
+		req.Header.Set("X-Curator-Timestamp", tc.timestamp)
+		req.Header.Set("X-Curator-Signature", tc.signature)
 		w := httptest.NewRecorder()
 		protected(w, req, next)
 		if w.Code != tc.want {t.Errorf("got HTTP %d, wanted %d", w.Code, tc.want)}
 	}
-	t.Setenv("CURATOR_BRIDGE_TOKEN", "too-short")
+	t.Setenv("CURATOR_BRIDGE_PUBLIC_KEY", "invalid")
 	w := httptest.NewRecorder()
 	protected(w, httptest.NewRequest(http.MethodPost, "/mcp", nil), next)
-	if w.Code != http.StatusServiceUnavailable {t.Error("invalid secret configuration did not fail closed")}
+	if w.Code != http.StatusServiceUnavailable {t.Error("invalid key configuration did not fail closed")}
 }
