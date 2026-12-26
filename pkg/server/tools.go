@@ -90,7 +90,7 @@ func (rt Runtime) sync(ctx context.Context) SyncStatus {
 func makeServer() *mcp.Server { return serverFor(runtimeFromEnv()) }
 
 func bridgeMode() bool {
-	_, ok := os.LookupEnv("CURATOR_BRIDGE_TOKEN")
+	_, ok := os.LookupEnv("CURATOR_BRIDGE_PUBLIC_KEY")
 	return ok
 }
 
