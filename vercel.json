@@ -6,6 +6,7 @@
     }
   },
   "rewrites": [
+    { "source": "/sports/tick", "destination": "/api/mcp?resource=sports" },
     { "source": "/tv/setup", "destination": "/api/mcp?resource=tv&action=setup" },
     { "source": "/tv/setup.js", "destination": "/api/mcp?resource=tv&action=setup-js" },
     { "source": "/tv/setup.css", "destination": "/api/mcp?resource=tv&action=setup-css" },
