@@ -63,7 +63,7 @@ func sportsJSON(ctx context.Context,endpoint,header,key string,out any) error {
  resp,err:=sportsHTTP.Do(req); if err!=nil{return errors.New("provider unavailable")}; defer resp.Body.Close(); if resp.StatusCode!=200{return errors.New("provider status unavailable")}; if json.NewDecoder(io.LimitReader(resp.Body,2<<20)).Decode(out)!=nil{return errors.New("invalid provider response")}; return nil
 }
 func footballMatches(ctx context.Context,now time.Time)([]sportsMatch,bool){
- key:=os.Getenv("FOOTBALL_DATA_API_KEY"); if key==""{return nil,false}; out:=[]sportsMatch{}; allOK:=true
+ key:=os.Getenv("FOOTBALL_DATA_API_KEY"); if key==""{key=os.Getenv("FOOTBALLDATA_API_KEY")}; if key==""{return nil,false}; out:=[]sportsMatch{}; allOK:=true
  for _,team:=range []struct{ID int;Name string}{{66,"Manchester United"},{86,"Real Madrid"}} {
   var data struct { Matches *[]struct{ ID int `json:"id"`; UTCDate time.Time `json:"utcDate"`; Status string `json:"status"`; Home struct{ID int `json:"id"`} `json:"homeTeam"`; Away struct{ID int `json:"id"`} `json:"awayTeam"` } `json:"matches"` }
   endpoint:=fmt.Sprintf("https://api.football-data.org/v4/teams/%d/matches?dateFrom=%s&dateTo=%s&limit=100",team.ID,now.Add(-24*time.Hour).Format("2006-01-02"),now.Add(48*time.Hour).Format("2006-01-02"))
