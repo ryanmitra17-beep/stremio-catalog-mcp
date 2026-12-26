@@ -54,7 +54,7 @@ func SportsHandler(w http.ResponseWriter,r *http.Request) {
  b,err:=io.ReadAll(http.MaxBytesReader(w,r.Body,2048)); if err!=nil {w.WriteHeader(400);return}
  if !validSportsSignature(r.Header.Get("Upstash-Signature"),b,time.Now(),os.Getenv("QSTASH_CURRENT_SIGNING_KEY"),os.Getenv("QSTASH_NEXT_SIGNING_KEY")){w.WriteHeader(401);return}
  ctx,cancel:=context.WithTimeout(r.Context(),45*time.Second); defer cancel()
- report,err:=runtimeFromEnv().sportsTick(ctx,time.Now().UTC()); if err!=nil {w.WriteHeader(503); _=json.NewEncoder(w).Encode(map[string]string{"status":"paused_or_unavailable"});return}; _=json.NewEncoder(w).Encode(report)
+ report,err:=runtimeFromEnv().sportsTick(ctx,time.Now().UTC()); if err!=nil {w.WriteHeader(503); _=json.NewEncoder(w).Encode(map[string]string{"status":"paused_or_unavailable"});return}; fmt.Fprintf(os.Stderr,"sports report: mode=%s decision=%s football_ok=%t cricket_ok=%t changed=%t promoted=%t\n",report.Mode,report.Decision,report.FootballOK,report.CricketOK,report.Changed,report.Promoted); _=json.NewEncoder(w).Encode(report)
 }
 
 var sportsHTTP=&http.Client{Timeout:7*time.Second,CheckRedirect:func(_ *http.Request,_ []*http.Request) error{return errors.New("redirect forbidden")}}
