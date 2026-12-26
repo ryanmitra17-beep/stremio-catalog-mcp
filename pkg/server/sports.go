@@ -31,7 +31,7 @@ const sportsDestination = "https://stremio-curator-backend.vercel.app/sports/tic
 
 type sportsMatch struct { ID string `json:"id"`; Start time.Time `json:"start"`; State string `json:"state"`; Team string `json:"team"` }
 type sportsState struct {
- LastTick time.Time `json:"last_tick"`; CricketAt time.Time `json:"cricket_at"`; CricketOK bool `json:"cricket_ok"`; Cricket []sportsMatch `json:"cricket"`
+ LastTick time.Time `json:"last_tick"`; CricketAt time.Time `json:"cricket_at"`; CricketSource string `json:"cricket_source"`; CricketOK bool `json:"cricket_ok"`; Cricket []sportsMatch `json:"cricket"`
  LastActive time.Time `json:"last_active"`; LastFootballActive time.Time `json:"last_football_active"`; LastCricketActive time.Time `json:"last_cricket_active"`; InactiveSince time.Time `json:"inactive_since"`; Promoted bool `json:"promoted"`; Pending bool `json:"pending"`; BaseOrder string `json:"base_order"`; PromotedOrder string `json:"promoted_order"`
 }
 type sportsReport struct { Mode string `json:"mode"`; Decision string `json:"decision"`; FootballOK bool `json:"football_ok"`; CricketOK bool `json:"cricket_ok"`; Active []string `json:"active_teams,omitempty"`; Changed bool `json:"changed"`; Promoted bool `json:"promoted"` }
@@ -72,10 +72,22 @@ func footballMatches(ctx context.Context,now time.Time)([]sportsMatch,bool){
  }; return out,allOK
 }
 func cricketTeam(s string)string {switch strings.ToLower(strings.TrimSpace(s)){case "india":return "India men's cricket";case "royal challengers bengaluru","royal challengers bangalore":return "Royal Challengers Bengaluru";case "kolkata knight riders":return "Kolkata Knight Riders"};return ""}
+// eCricScore provides past/upcoming/live matches together in a single, non-paginated response.
+func cricketFeedTeam(s string)string {s=strings.TrimSpace(s); if i:=strings.LastIndex(s," ["); i>=0&&strings.HasSuffix(s,"]"){s=s[:i]}; return cricketTeam(s)}
 func cricketMatches(ctx context.Context,now time.Time)([]sportsMatch,bool){
- key:=os.Getenv("CRICKET_DATA_API_KEY"); if key==""{return nil,false}; var data struct {Status string `json:"status"`; Info struct{TotalRows *int `json:"totalRows"`} `json:"info"`; Data *[]struct{ID string `json:"id"`; Name string `json:"name"`; Teams []string `json:"teams"`; Date string `json:"dateTimeGMT"`; Started *bool `json:"matchStarted"`; Ended *bool `json:"matchEnded"`} `json:"data"` }
- if sportsJSON(ctx,"https://api.cricapi.com/v1/currentMatches?offset=0&apikey="+url.QueryEscape(key),"","",&data)!=nil || data.Status!="success" || data.Data==nil{return nil,false}; out:=[]sportsMatch{}; ok:=data.Info.TotalRows!=nil && *data.Info.TotalRows<=len(*data.Data)
- for _,m:=range *data.Data {n:=strings.ToLower(m.Name); if strings.Contains(n,"women")||strings.Contains(n,"under-19")||strings.Contains(n,"u19")||strings.Contains(n,"under 19"){continue}; for _,name:=range m.Teams {team:=cricketTeam(name); if team==""{continue}; if m.ID==""||m.Started==nil||m.Ended==nil{ok=false;continue}; start,e:=time.Parse(time.RFC3339,m.Date); if e!=nil{start,e=time.Parse("2006-01-02T15:04:05",m.Date)}; if e!=nil{ok=false;continue}; state:="scheduled"; if *m.Ended{state="ended"}else if *m.Started{state="live"}else if now.After(start.Add(20*time.Minute)){ok=false}; out=append(out,sportsMatch{"cricket:"+m.ID,start,state,team}) } }; return out,ok
+ key:=os.Getenv("CRICKET_DATA_API_KEY"); if key==""{return nil,false}
+ var data struct {Status string `json:"status"`; Info struct{TotalRows *int `json:"totalRows"`} `json:"info"`; Data *[]struct{ID string `json:"id"`; Team1 string `json:"t1"`; Team2 string `json:"t2"`; Series string `json:"series"`; Date string `json:"dateTimeGMT"`; MatchState string `json:"ms"`} `json:"data"` }
+ if sportsJSON(ctx,"https://api.cricapi.com/v1/cricScore?apikey="+url.QueryEscape(key),"","",&data)!=nil || data.Status!="success" || data.Data==nil{return nil,false}
+ out:=[]sportsMatch{}; ok:=data.Info.TotalRows==nil||*data.Info.TotalRows<=len(*data.Data)
+ for _,m:=range *data.Data {
+  n:=strings.ToLower(m.Series); if strings.Contains(n,"women")||strings.Contains(n,"under-19")||strings.Contains(n,"u19")||strings.Contains(n,"under 19"){continue}
+  for _,name:=range []string{m.Team1,m.Team2}{team:=cricketFeedTeam(name);if team==""{continue}
+   start,e:=time.Parse(time.RFC3339,m.Date);if e!=nil{start,e=time.Parse("2006-01-02T15:04:05",m.Date)};if e!=nil||m.ID==""{ok=false;continue}
+   state:="";switch strings.ToLower(m.MatchState){case "fixture":state="scheduled";if now.After(start.Add(20*time.Minute)){ok=false};case "live":state="live";case "result":state="ended";default:ok=false;continue}
+   out=append(out,sportsMatch{"cricket:"+m.ID,start,state,team})
+  }
+ }
+ return out,ok
 }
 
 func recentUnknownSports(now,last time.Time,ok bool)bool{return !ok&&!last.IsZero()&&now.Sub(last)<60*time.Minute}
@@ -96,7 +108,7 @@ func (rt Runtime) sportsTick(ctx context.Context,now time.Time)(sportsReport,err
  save:=func()error{b,e:=json.Marshal(state);if e!=nil{return e}; ok,e:=store.CAS(ctx,raw,string(b));if e!=nil||!ok{return errors.New("sports state conflict")};raw=string(b);return nil}
  if state.Pending{report.Decision="manual_reconciliation_required";return report,nil}; if !state.LastTick.IsZero()&&now.Sub(state.LastTick)<4*time.Minute{report.Decision="duplicate_tick";return report,nil}; state.LastTick=now
  // Persist cricket throttle before calling provider. At most 72 calls/day, even on failures.
- refreshCricket:=state.CricketAt.IsZero()||now.Sub(state.CricketAt)>=20*time.Minute; if refreshCricket {state.CricketAt=now;state.CricketOK=false;state.Cricket=nil}; if err=save();err!=nil{return report,err}
+ refreshCricket:=state.CricketSource!="cricScore"||state.CricketAt.IsZero()||now.Sub(state.CricketAt)>=20*time.Minute; if refreshCricket {state.CricketSource="cricScore";state.CricketAt=now;state.CricketOK=false;state.Cricket=nil}; if err=save();err!=nil{return report,err}
  if refreshCricket{state.Cricket,state.CricketOK=cricketMatches(ctx,now)}; football,footballOK:=footballMatches(ctx,now); report.FootballOK=footballOK;report.CricketOK=state.CricketOK && now.Sub(state.CricketAt)<25*time.Minute
  footballActive:=activeSports(now,football); var cricketActive []string; if now.Sub(state.CricketAt)<25*time.Minute{cricketActive=activeSports(now,state.Cricket)}
  report.Active=append(footballActive,cricketActive...); active:=len(report.Active)>0
