@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +21,7 @@ type HomeUpdateResult struct {
 	Summary []string           `json:"summary"`
 	Message string             `json:"message"`
 	Layout  stremio.HomeLayout `json:"layout"`
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
 func (rt Runtime) readLayoutStores(ctx context.Context) (string, catalog.State, string, stremio.VisibilityState, error) {
@@ -62,7 +65,7 @@ func (rt Runtime) homeLayoutGet(ctx context.Context) (stremio.HomeLayout, error)
 	return stremio.BuildHomeLayout(addons, state, visibility)
 }
 
-func (rt Runtime) homeLayoutUpdate(ctx context.Context, input stremio.HomeUpdateInput) (HomeUpdateResult, error) {
+func (rt Runtime) homeLayoutUpdate(ctx context.Context, input stremio.HomeUpdateInput, initialGuard ...string) (HomeUpdateResult, error) {
 	if rt.Account.AuthKey == "" {
 		return rt.offlineHomeUpdate(ctx, input)
 	}
@@ -96,6 +99,21 @@ func (rt Runtime) homeLayoutUpdate(ctx context.Context, input stremio.HomeUpdate
 	if err != nil {
 		return HomeUpdateResult{}, err
 	}
+	var fingerprint string
+	if len(initialGuard) != 0 {
+		// Include raw descriptors and state in a hash; never expose the raw backup.
+		encoded, hashErr := json.Marshal(struct {
+			Addons []stremio.Descriptor
+			Catalog string
+			Visibility string
+		}{originalAddons, catalogRaw, visibilityRaw})
+		if hashErr != nil { return HomeUpdateResult{}, errors.New("unable to fingerprint current layout") }
+		digest := sha256.Sum256(encoded)
+		fingerprint = hex.EncodeToString(digest[:])
+		if !input.DryRun && (initialGuard[0] == "" || fingerprint != initialGuard[0]) {
+			return HomeUpdateResult{}, errors.New("approved preview no longer matches current account; no edits applied")
+		}
+	}
 	manifestURL := ""
 	if rt.BaseURL != "" && rt.FeedToken != "" {
 		manifestURL, err = stremio.ManifestURL(rt.BaseURL, rt.FeedToken, originalCatalog.Revision+1)
@@ -113,7 +131,7 @@ func (rt Runtime) homeLayoutUpdate(ctx context.Context, input stremio.HomeUpdate
 	}
 	visibilityChanged := !reflect.DeepEqual(plan.Visibility, originalVisibility)
 	changed := plan.AccountChanged || plan.CatalogsChanged || visibilityChanged
-	result := HomeUpdateResult{DryRun: input.DryRun, Changed: changed, Summary: plan.Summary, Layout: view}
+	result := HomeUpdateResult{DryRun: input.DryRun, Changed: changed, Summary: plan.Summary, Layout: view, Fingerprint: fingerprint}
 	if input.DryRun {
 		result.Message = "Preview only; Stremio and Redis were not modified."
 		return result, nil
@@ -134,6 +152,15 @@ func (rt Runtime) homeLayoutUpdate(ctx context.Context, input stremio.HomeUpdate
 	}
 	if rt.Account.BeforeReplace == nil {
 		return HomeUpdateResult{}, errors.New("account backup is not configured; refusing to update Stremio")
+	}
+	if len(initialGuard) != 0 {
+		// Claim a durable one-shot write under the existing synchronization lock.
+		// Never automatically retry if the outcome is uncertain.
+		guardStore := &catalog.RedisStore{URL:rt.Store.URL, Token:rt.Store.Token, Key:rt.Store.Key+":curator-xperience-initial-v1"}
+		claimed, guardErr := guardStore.CAS(ctx, "", "started:"+fingerprint)
+		if guardErr != nil || !claimed {
+			return HomeUpdateResult{}, errors.New("initial board write already attempted or guard unavailable; inspect account before any retry")
+		}
 	}
 	if err := rt.Account.BeforeReplace(ctx, latest); err != nil {
 		return HomeUpdateResult{}, fmt.Errorf("account backup failed, no changes saved: %w", err)
@@ -212,4 +239,19 @@ func (rt Runtime) homeLayoutUpdate(ctx context.Context, input stremio.HomeUpdate
 		return HomeUpdateResult{}, fmt.Errorf("Stremio update may have applied, but verification failed: %w; account backup retained", verifyErr)
 	}
 	return HomeUpdateResult{}, errors.New("Stremio returned an unexpected account configuration after the write; account backup retained; no automatic rollback to avoid overwriting concurrent edits")
+}
+
+type InitialXperienceInput struct {
+	Apply bool `json:"apply,omitempty" jsonschema:"False previews only; true applies the fixed approved initial layout once"`
+	ExpectedFingerprint string `json:"expected_fingerprint,omitempty" jsonschema:"Exact fingerprint from the successful preview for apply"`
+}
+
+func (rt Runtime) initialXperienceLayout(ctx context.Context, in InitialXperienceInput) (HomeUpdateResult, error) {
+	if !bridgeMode() || rt.Account.AuthKey == "" { return HomeUpdateResult{}, errors.New("private authenticated account bridge required") }
+	if in.Apply && len(in.ExpectedFingerprint) != 64 { return HomeUpdateResult{}, errors.New("approved preview fingerprint required") }
+	var input stremio.HomeUpdateInput
+	const approvedPlan = `{"visibility":[{"row":{"addon_id":"com.linvo.cinemeta","catalog_id":"top","type":"movie"},"visible":false},{"row":{"addon_id":"com.linvo.cinemeta","catalog_id":"top","type":"series"},"visible":false},{"row":{"addon_id":"com.linvo.cinemeta","catalog_id":"imdbRating","type":"movie"},"visible":false},{"row":{"addon_id":"com.linvo.cinemeta","catalog_id":"imdbRating","type":"series"},"visible":false},{"row":{"addon_id":"org.sportstors","catalog_id":"sports_cats","type":"sports"},"visible":false},{"row":{"addon_id":"community.yts","catalog_id":"yts","type":"movie"},"visible":false},{"row":{"addon_id":"community.fmovies","catalog_id":"top","type":"movie"},"visible":false},{"row":{"addon_id":"community.stremio.debrid-search","catalog_id":"debridsearch","type":"other"},"visible":false},{"row":{"addon_id":"org.stremio.cinemeta-catalogs-halloweenpopular","catalog_id":"halloweenpopular","type":"movie"},"visible":false},{"row":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"streaming_netflix_movies","type":"movie"},"visible":false},{"row":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"streaming_netflix_series","type":"series"},"visible":false},{"row":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"snoak_latest_netflix_movies","type":"movie"},"visible":false},{"row":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"snoak_latest_netflix_series","type":"series"},"visible":false},{"row":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"snoak_latest_prime_series","type":"series"},"visible":false},{"row":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"snoak_latest_prime_movies","type":"movie"},"visible":false},{"row":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"snoak_latest_hbo_series","type":"series"},"visible":false},{"row":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"snoak_latest_hbo_movies","type":"movie"},"visible":false},{"row":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"snoak_latest_disney_series","type":"series"},"visible":false},{"row":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"snoak_latest_disney_movies","type":"movie"},"visible":false},{"row":{"addon_id":"community.sports.fly","catalog_id":"sports_football","type":"sport"},"visible":false},{"row":{"addon_id":"community.sports.fly","catalog_id":"sports_fight","type":"sport"},"visible":false},{"row":{"addon_id":"community.sports.fly","catalog_id":"sports_tennis","type":"sport"},"visible":false},{"row":{"addon_id":"community.sports.fly","catalog_id":"sports_cricket","type":"sport"},"visible":false}],"row_moves":[{"row":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"trending_movies","type":"movie"},"before":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"snoak_top100_movies","type":"movie"}},{"row":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"trending_series","type":"series"},"after":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"trending_movies","type":"movie"}},{"row":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"new_latest_digital_movies","type":"movie"},"after":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"snoak_top100_series","type":"series"}},{"row":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"on_the_air_series","type":"series"},"after":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"new_latest_digital_movies","type":"movie"}},{"row":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"now_playing_movies","type":"movie"},"after":{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","catalog_id":"on_the_air_series","type":"series"}}],"addon_moves":[{"addon_id":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946","before":"com.stremio.torrentio.addon"},{"addon_id":"org.trakt.215c65f7","after":"app.xperience.e8fc9807-42aa-4c9a-a9c6-4b938eda0946"}]}`
+	if err := json.Unmarshal([]byte(approvedPlan), &input); err != nil { return HomeUpdateResult{}, errors.New("invalid fixed layout plan") }
+	input.DryRun = !in.Apply
+	return rt.homeLayoutUpdate(ctx, input, in.ExpectedFingerprint)
 }
