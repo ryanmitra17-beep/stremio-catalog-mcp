@@ -2,6 +2,8 @@ package server
 
 import (
 	"net/http"
+	"crypto/subtle"
+	"os"
 	"strings"
 	"sync"
 
@@ -50,6 +52,23 @@ func verifier() (*keymaster.Verifier, error) {
 // token for this server on every MCP request. Missing or invalid configuration
 // fails closed.
 func protected(w http.ResponseWriter, r *http.Request, next http.Handler) {
+	// Dedicated private Sites-to-backend access. Never accept credentials in URLs.
+	if token, configured := os.LookupEnv("CURATOR_BRIDGE_TOKEN"); configured {
+		if len(token) < 64 {
+			http.Error(w, "MCP endpoint not configured", http.StatusServiceUnavailable)
+			return
+		}
+		if r.URL.Query().Get("keymaster") != "" || strings.HasPrefix(r.URL.Path, "/.well-known/") {
+			http.NotFound(w, r)
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+		return
+	}
 	v, err := verifier()
 	if err != nil {
 		http.Error(w, "MCP endpoint not configured", http.StatusServiceUnavailable)
