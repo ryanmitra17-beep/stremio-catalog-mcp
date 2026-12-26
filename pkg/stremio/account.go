@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"reflect"
 	"strings"
 	"time"
@@ -127,9 +128,28 @@ func (a AccountAPI) call(ctx context.Context, method string, payload map[string]
 }
 
 func (a AccountAPI) Get(ctx context.Context) ([]Descriptor, error) {
+	// Trim accidental clipboard whitespace in memory only. Never return the key.
+	_, privateBridge := os.LookupEnv("CURATOR_BRIDGE_PUBLIC_KEY")
+	if privateBridge {
+		a.AuthKey = strings.TrimSpace(a.AuthKey)
+	}
+	if privateBridge && (a.AuthKey == "" || a.AuthKey == "STREMIO_AUTH_KEY" || strings.ContainsAny(a.AuthKey, "\r\n\t ")) {
+		return nil, errors.New("authentication failed: session key is absent or malformed")
+	}
 	raw, err := a.call(ctx, "AddonCollectionGet", map[string]any{"update": true})
 	if err != nil {
-		return nil, err
+		if !privateBridge {
+			return nil, err
+		}
+		// Only do additional read-only diagnosis in the private signed bridge.
+		// A verified account with a failing refresh may still have a readable cached collection.
+		if _, verifyErr := a.call(ctx, "GetUser", map[string]any{}); verifyErr != nil {
+			return nil, errors.New("authentication failed: Stremio could not verify this session")
+		}
+		raw, err = a.call(ctx, "AddonCollectionGet", map[string]any{"update": false})
+		if err != nil {
+			return nil, errors.New("unexpected Stremio addonCollectionGet response: session verified, collection retrieval failed")
+		}
 	}
 	var result struct {
 		Addons []Descriptor `json:"addons"`
