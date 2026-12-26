@@ -32,7 +32,7 @@ const sportsDestination = "https://stremio-curator-backend.vercel.app/sports/tic
 type sportsMatch struct { ID string `json:"id"`; Start time.Time `json:"start"`; State string `json:"state"`; Team string `json:"team"` }
 type sportsState struct {
  LastTick time.Time `json:"last_tick"`; CricketAt time.Time `json:"cricket_at"`; CricketOK bool `json:"cricket_ok"`; Cricket []sportsMatch `json:"cricket"`
- LastActive time.Time `json:"last_active"`; InactiveSince time.Time `json:"inactive_since"`; Promoted bool `json:"promoted"`; Pending bool `json:"pending"`; BaseOrder string `json:"base_order"`; PromotedOrder string `json:"promoted_order"`
+ LastActive time.Time `json:"last_active"`; LastFootballActive time.Time `json:"last_football_active"`; LastCricketActive time.Time `json:"last_cricket_active"`; InactiveSince time.Time `json:"inactive_since"`; Promoted bool `json:"promoted"`; Pending bool `json:"pending"`; BaseOrder string `json:"base_order"`; PromotedOrder string `json:"promoted_order"`
 }
 type sportsReport struct { Mode string `json:"mode"`; Decision string `json:"decision"`; FootballOK bool `json:"football_ok"`; CricketOK bool `json:"cricket_ok"`; Active []string `json:"active_teams,omitempty"`; Changed bool `json:"changed"`; Promoted bool `json:"promoted"` }
 
@@ -78,6 +78,7 @@ func cricketMatches(ctx context.Context,now time.Time)([]sportsMatch,bool){
  for _,m:=range *data.Data {n:=strings.ToLower(m.Name); if strings.Contains(n,"women")||strings.Contains(n,"under-19")||strings.Contains(n,"u19")||strings.Contains(n,"under 19"){continue}; for _,name:=range m.Teams {team:=cricketTeam(name); if team==""{continue}; if m.ID==""||m.Started==nil||m.Ended==nil{ok=false;continue}; start,e:=time.Parse(time.RFC3339,m.Date); if e!=nil{start,e=time.Parse("2006-01-02T15:04:05",m.Date)}; if e!=nil{ok=false;continue}; state:="scheduled"; if *m.Ended{state="ended"}else if *m.Started{state="live"}else if now.After(start.Add(20*time.Minute)){ok=false}; out=append(out,sportsMatch{"cricket:"+m.ID,start,state,team}) } }; return out,ok
 }
 
+func recentUnknownSports(now,last time.Time,ok bool)bool{return !ok&&!last.IsZero()&&now.Sub(last)<60*time.Minute}
 func activeSports(now time.Time,matches []sportsMatch)[]string {seen:=map[string]bool{}; out:=[]string{}; for _,m:=range matches {if m.State=="live" || (m.State=="scheduled" && !now.Before(m.Start.Add(-30*time.Minute)) && now.Before(m.Start.Add(20*time.Minute))) {if !seen[m.Team]{out=append(out,m.Team);seen[m.Team]=true}}};return out}
 func sportsID(d stremio.Descriptor)string {var v struct{ID string `json:"id"`}; _=json.Unmarshal(d.Manifest,&v); return v.ID}
 // Hash the ordered IDs+transport URLs; never store or return URLs. Manifest
@@ -97,9 +98,20 @@ func (rt Runtime) sportsTick(ctx context.Context,now time.Time)(sportsReport,err
  // Persist cricket throttle before calling provider. At most 72 calls/day, even on failures.
  refreshCricket:=state.CricketAt.IsZero()||now.Sub(state.CricketAt)>=20*time.Minute; if refreshCricket {state.CricketAt=now;state.CricketOK=false;state.Cricket=nil}; if err=save();err!=nil{return report,err}
  if refreshCricket{state.Cricket,state.CricketOK=cricketMatches(ctx,now)}; football,footballOK:=footballMatches(ctx,now); report.FootballOK=footballOK;report.CricketOK=state.CricketOK && now.Sub(state.CricketAt)<25*time.Minute
- combined:=append([]sportsMatch{},football...);if now.Sub(state.CricketAt)<25*time.Minute{combined=append(combined,state.Cricket...)}; report.Active=activeSports(now,combined); active:=len(report.Active)>0
- if active{state.LastActive=now;state.InactiveSince=time.Time{}}else if report.FootballOK&&report.CricketOK&&state.InactiveSince.IsZero(){state.InactiveSince=now}; if !active&&(!report.FootballOK||!report.CricketOK){state.InactiveSince=time.Time{}};if err=save();err!=nil{return report,err}
- if !active&&(!report.FootballOK||!report.CricketOK){report.Decision="data_incomplete_preserve_layout";return report,nil}; if !active&&state.Promoted&&now.Sub(state.InactiveSince)<15*time.Minute{report.Decision="cooldown";return report,nil}
+ footballActive:=activeSports(now,football); var cricketActive []string; if now.Sub(state.CricketAt)<25*time.Minute{cricketActive=activeSports(now,state.Cricket)}
+ report.Active=append(footballActive,cricketActive...); active:=len(report.Active)>0
+ // Track only providers which actually triggered a promotion. An unrelated incomplete feed must not block restoration.
+ if !state.Promoted {state.LastFootballActive=time.Time{};state.LastCricketActive=time.Time{}}
+ if len(footballActive)>0 {state.LastFootballActive=now}
+ if len(cricketActive)>0 {state.LastCricketActive=now}
+ if active{state.LastActive=now;state.InactiveSince=time.Time{}}
+ // If a relevant feed goes missing, preserve the promotion for a limited grace period, then restore instead of getting stuck forever.
+ uncertain:=state.Promoted&&(recentUnknownSports(now,state.LastFootballActive,report.FootballOK)||recentUnknownSports(now,state.LastCricketActive,report.CricketOK))
+ if !active {if uncertain {state.InactiveSince=time.Time{}}else if state.InactiveSince.IsZero(){state.InactiveSince=now}}
+ if err=save();err!=nil{return report,err}
+ if !active&&uncertain{report.Decision="relevant_feed_grace";return report,nil}
+ if !active&&!state.Promoted&&(!report.FootballOK||!report.CricketOK){report.Decision="data_incomplete_preserve_layout";return report,nil}
+ if !active&&state.Promoted&&now.Sub(state.InactiveSince)<15*time.Minute{report.Decision="cooldown";return report,nil}
  if active==state.Promoted{report.Decision="already_correct";return report,nil}; if mode=="observe"{report.Decision="would_restore";if active{report.Decision="would_promote"};return report,nil}
  original,err:=rt.Account.Get(ctx);if err!=nil{return report,errors.New("account unavailable")}; if !active&&orderHash(original)!=state.PromotedOrder{report.Decision="manual_layout_changed";return report,nil}; moved,err:=sportsMove(original,active);if err!=nil{report.Decision="manual_layout_changed";return report,nil}; if !active&&orderHash(moved)!=state.BaseOrder{report.Decision="manual_layout_changed";return report,nil}
  latest,err:=rt.Account.Get(ctx);if err!=nil||!reflect.DeepEqual(latest,original){return report,errors.New("account changed concurrently")}; if rt.Account.BeforeReplace==nil||rt.Account.BeforeReplace(ctx,latest)!=nil{return report,errors.New("backup unavailable")}
