@@ -64,10 +64,10 @@ func sportsJSON(ctx context.Context,endpoint,header,key string,out any) error {
 }
 func footballMatches(ctx context.Context,now time.Time)([]sportsMatch,bool){
  key:=os.Getenv("FOOTBALL_DATA_API_KEY"); if key==""{key=os.Getenv("FOOTBALLDATA_API_KEY")}; if key==""{return nil,false}; out:=[]sportsMatch{}; allOK:=true
- for _,team:=range []struct{ID int;Name string}{{66,"Manchester United"},{86,"Real Madrid"}} {
+ for _,team:=range []struct{ID int;Name string}{{66,"Manchester United"},{86,"Real Madrid"},{770,"England men’s football"},{760,"Spain men’s football"},{773,"France men’s football"},{764,"Brazil men’s football"}} {
   var data struct { Matches *[]struct{ ID int `json:"id"`; UTCDate time.Time `json:"utcDate"`; Status string `json:"status"`; Home struct{ID int `json:"id"`} `json:"homeTeam"`; Away struct{ID int `json:"id"`} `json:"awayTeam"` } `json:"matches"` }
   endpoint:=fmt.Sprintf("https://api.football-data.org/v4/teams/%d/matches?dateFrom=%s&dateTo=%s&limit=100",team.ID,now.Add(-24*time.Hour).Format("2006-01-02"),now.Add(48*time.Hour).Format("2006-01-02"))
-  if sportsJSON(ctx,endpoint,"X-Auth-Token",key,&data)!=nil || data.Matches==nil {allOK=false;continue}
+  teamCtx,cancelTeam:=context.WithTimeout(ctx,4*time.Second); fetchErr:=sportsJSON(teamCtx,endpoint,"X-Auth-Token",key,&data); cancelTeam(); if fetchErr!=nil || data.Matches==nil {allOK=false;continue}
   for _,m:=range *data.Matches{ if m.ID<=0 || m.UTCDate.IsZero() || (m.Home.ID!=team.ID && m.Away.ID!=team.ID){allOK=false;continue}; state:=""; switch m.Status {case "TIMED":state="scheduled";if now.After(m.UTCDate.Add(20*time.Minute)){allOK=false};case "IN_PLAY","PAUSED":state="live";case "FINISHED","AWARDED","CANCELLED","POSTPONED","SUSPENDED":state="ended";case "SCHEDULED":continue;default:allOK=false;continue}; out=append(out,sportsMatch{fmt.Sprintf("football:%d",m.ID),m.UTCDate,state,team.Name}) }
  }; return out,allOK
 }
