@@ -32,7 +32,7 @@ const sportsDestination = "https://stremio-curator-backend.vercel.app/sports/tic
 type sportsMatch struct { ID string `json:"id"`; Start time.Time `json:"start"`; State string `json:"state"`; Team string `json:"team"` }
 type sportsState struct {
  LastTick time.Time `json:"last_tick"`; CricketAt time.Time `json:"cricket_at"`; CricketSource string `json:"cricket_source"`; CricketOK bool `json:"cricket_ok"`; Cricket []sportsMatch `json:"cricket"`
- LastActive time.Time `json:"last_active"`; LastFootballActive time.Time `json:"last_football_active"`; LastCricketActive time.Time `json:"last_cricket_active"`; InactiveSince time.Time `json:"inactive_since"`; Promoted bool `json:"promoted"`; Pending bool `json:"pending"`; BaseOrder string `json:"base_order"`; PromotedOrder string `json:"promoted_order"`
+ LastActive time.Time `json:"last_active"`; LastFootballActive time.Time `json:"last_football_active"`; LastCricketActive time.Time `json:"last_cricket_active"`; InactiveSince time.Time `json:"inactive_since"`; Promoted bool `json:"promoted"`; Pending bool `json:"pending"`; ReinstallReconciled bool `json:"reinstall_reconciled,omitempty"`; BaseOrder string `json:"base_order"`; PromotedOrder string `json:"promoted_order"`
 }
 type sportsReport struct { Mode string `json:"mode"`; Decision string `json:"decision"`; FootballOK bool `json:"football_ok"`; CricketOK bool `json:"cricket_ok"`; Active []string `json:"active_teams,omitempty"`; Changed bool `json:"changed"`; Promoted bool `json:"promoted"` }
 
@@ -106,7 +106,21 @@ func (rt Runtime) sportsTick(ctx context.Context,now time.Time)(sportsReport,err
  if rt.Store==nil||!bridgeMode(){return report,errors.New("missing private bridge")}; if mode=="active" {if err:=rt.hideSportsTodayOnce(ctx);err!=nil{fmt.Fprintln(os.Stderr,"sports Today hide needs reconciliation");return report,err}}; lock,err:=catalog.NewID();if err!=nil{return report,err}; locked,err:=rt.Store.AcquireSyncLock(ctx,lock); if err!=nil||!locked{return report,errors.New("busy")}; defer func(){c,cancel:=context.WithTimeout(context.Background(),3*time.Second);defer cancel();_=rt.Store.ReleaseSyncLock(c,lock)}()
  store:=&catalog.RedisStore{URL:rt.Store.URL,Token:rt.Store.Token,Key:rt.Store.Key+":sports-v1"}; raw,err:=store.Load(ctx);if err!=nil{return report,err}; state:=sportsState{};if raw!=""&&json.Unmarshal([]byte(raw),&state)!=nil{return report,errors.New("invalid sports state")}; report.Promoted=state.Promoted
  save:=func()error{b,e:=json.Marshal(state);if e!=nil{return e}; ok,e:=store.CAS(ctx,raw,string(b));if e!=nil||!ok{return errors.New("sports state conflict")};raw=string(b);return nil}
- if state.Pending{report.Decision="manual_reconciliation_required";return report,nil}; if !state.LastTick.IsZero()&&now.Sub(state.LastTick)<4*time.Minute{report.Decision="duplicate_tick";return report,nil}; state.LastTick=now
+ if state.Pending{report.Decision="manual_reconciliation_required";return report,nil}
+ // The user reinstalled Sports Streams and authorized restoration. Reconcile once
+ // only, and only on the observed 21-addon baseline with Xperience/Trakt first
+ // and the unique Sports Streams addon last. Never overwrite other addon order.
+ if mode=="active" && !state.ReinstallReconciled {
+  original,e:=rt.Account.Get(ctx);if e!=nil{return report,errors.New("reinstall account read unavailable")}
+  if state.Promoted && orderHash(original)!=state.PromotedOrder {
+   if len(original)!=21 {report.Decision="manual_layout_changed";return report,nil}
+   if _,e=sportsMove(original,true);e!=nil{report.Decision="manual_layout_changed";return report,nil}
+   state.Promoted=false;state.BaseOrder="";state.PromotedOrder="";state.LastTick=time.Time{};state.InactiveSince=time.Time{};report.Promoted=false
+   fmt.Fprintln(os.Stderr,"sports reinstall baseline reconciled")
+  }
+  state.ReinstallReconciled=true;if err=save();err!=nil{return report,err}
+ }
+ if !state.LastTick.IsZero()&&now.Sub(state.LastTick)<4*time.Minute{report.Decision="duplicate_tick";return report,nil}; state.LastTick=now
  // Persist cricket throttle before calling provider. At most 72 calls/day, even on failures.
  refreshCricket:=state.CricketSource!="cricScore-v2"||state.CricketAt.IsZero()||now.Sub(state.CricketAt)>=20*time.Minute; if refreshCricket {state.CricketSource="cricScore-v2";state.CricketAt=now;state.CricketOK=false;state.Cricket=nil}; if err=save();err!=nil{return report,err}
  if refreshCricket{state.Cricket,state.CricketOK=cricketMatches(ctx,now)}; football,footballOK:=footballMatches(ctx,now); report.FootballOK=footballOK;report.CricketOK=state.CricketOK && now.Sub(state.CricketAt)<25*time.Minute
