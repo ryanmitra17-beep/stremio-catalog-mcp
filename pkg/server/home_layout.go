@@ -157,7 +157,7 @@ func (rt Runtime) homeLayoutUpdate(ctx context.Context, input stremio.HomeUpdate
 		// Claim a durable one-shot write under the existing synchronization lock.
 		// Never automatically retry if the outcome is uncertain.
 		guardSuffix := ":curator-xperience-initial-v1"
-		if len(initialGuard) == 2 && initialGuard[1] == "sports-today-v1" { guardSuffix = ":sports-today-v1" }
+		if len(initialGuard) == 2 && initialGuard[1] == "sports-reinstall-live-only-v1" { guardSuffix = ":sports-reinstall-live-only-v1" }
 		guardStore := &catalog.RedisStore{URL:rt.Store.URL, Token:rt.Store.Token, Key:rt.Store.Key+guardSuffix}
 		claimed, guardErr := guardStore.CAS(ctx, "", "started:"+fingerprint)
 		if guardErr != nil || !claimed {
@@ -258,17 +258,17 @@ func (rt Runtime) initialXperienceLayout(ctx context.Context, in InitialXperienc
 	return rt.homeLayoutUpdate(ctx, input, in.ExpectedFingerprint)
 }
 
- // hideSportsTodayOnce applies only the user-approved one-row visibility edit.
+ // hideSportsTodayOnce applies the user-approved sports-only visibility restore after reinstall.
  // Reuses preview fingerprint, durable claim, account backup, verification, and the existing sync lock.
  func (rt Runtime) hideSportsTodayOnce(ctx context.Context) error {
   if !bridgeMode() || rt.Account.AuthKey == "" || rt.Store == nil {return errors.New("private authenticated account bridge required")}
-  guard := &catalog.RedisStore{URL:rt.Store.URL,Token:rt.Store.Token,Key:rt.Store.Key+":sports-today-v1"}
-  raw,err:=guard.Load(ctx);if err!=nil{return err};if raw=="done"{return nil};if raw!=""{return errors.New("sports Today visibility update needs reconciliation")}
+  guard := &catalog.RedisStore{URL:rt.Store.URL,Token:rt.Store.Token,Key:rt.Store.Key+":sports-reinstall-live-only-v1"}
+  raw,err:=guard.Load(ctx);if err!=nil{return err};if raw=="done"{return nil};if raw!=""{return errors.New("sports live-only visibility update needs reconciliation")}
   var input stremio.HomeUpdateInput
-  const approved = `{"visibility":[{"row":{"addon_id":"community.sports.fly","catalog_id":"sports_today","type":"sport"},"visible":false}]}`
+  const approved = `{"visibility":[{"row":{"addon_id":"community.sports.fly","catalog_id":"sports_today","type":"sport"},"visible":false},{"row":{"addon_id":"community.sports.fly","catalog_id":"sports_football","type":"sport"},"visible":false},{"row":{"addon_id":"community.sports.fly","catalog_id":"sports_fight","type":"sport"},"visible":false},{"row":{"addon_id":"community.sports.fly","catalog_id":"sports_tennis","type":"sport"},"visible":false},{"row":{"addon_id":"community.sports.fly","catalog_id":"sports_cricket","type":"sport"},"visible":false}]}`
   if err=json.Unmarshal([]byte(approved),&input);err!=nil{return err}
-  input.DryRun=true;preview,err:=rt.homeLayoutUpdate(ctx,input,"","sports-today-v1");if err!=nil{return err}
-  if !preview.Changed {ok,err:=guard.CAS(ctx,"","done");if err!=nil||!ok{return errors.New("sports Today guard unavailable")};fmt.Println("sports Today row already hidden");return nil}
-  input.DryRun=false;result,err:=rt.homeLayoutUpdate(ctx,input,preview.Fingerprint,"sports-today-v1");if err!=nil{return err};if !result.Synced{return errors.New("sports Today visibility not verified")}
-  ok,err:=guard.CAS(ctx,"started:"+preview.Fingerprint,"done");if err!=nil||!ok{return errors.New("sports Today visibility reconciliation required")};fmt.Println("sports Today row hidden and verified");return nil
+  input.DryRun=true;preview,err:=rt.homeLayoutUpdate(ctx,input,"","sports-reinstall-live-only-v1");if err!=nil{return err}
+  if !preview.Changed {ok,err:=guard.CAS(ctx,"","done");if err!=nil||!ok{return errors.New("sports live-only guard unavailable")};fmt.Println("sports live-only row already hidden");return nil}
+  input.DryRun=false;result,err:=rt.homeLayoutUpdate(ctx,input,preview.Fingerprint,"sports-reinstall-live-only-v1");if err!=nil{return err};if !result.Synced{return errors.New("sports live-only visibility not verified")}
+  ok,err:=guard.CAS(ctx,"started:"+preview.Fingerprint,"done");if err!=nil||!ok{return errors.New("sports live-only visibility reconciliation required")};fmt.Println("sports live-only row hidden and verified");return nil
  }
