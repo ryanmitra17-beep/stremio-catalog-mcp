@@ -71,7 +71,7 @@ func footballMatches(ctx context.Context,now time.Time)([]sportsMatch,bool){
   for _,m:=range *data.Matches{ if m.ID<=0 || m.UTCDate.IsZero() || (m.Home.ID!=team.ID && m.Away.ID!=team.ID){allOK=false;continue}; state:=""; switch m.Status {case "TIMED":state="scheduled";if now.After(m.UTCDate.Add(20*time.Minute)){allOK=false};case "IN_PLAY","PAUSED":state="live";case "FINISHED","AWARDED","CANCELLED","POSTPONED","SUSPENDED":state="ended";case "SCHEDULED":continue;default:allOK=false;continue}; out=append(out,sportsMatch{fmt.Sprintf("football:%d",m.ID),m.UTCDate,state,team.Name}) }
  }; return out,allOK
 }
-func cricketTeam(s string)string {switch strings.ToLower(strings.TrimSpace(s)){case "india":return "India men's cricket";case "royal challengers bengaluru","royal challengers bangalore":return "Royal Challengers Bengaluru";case "kolkata knight riders":return "Kolkata Knight Riders"};return ""}
+func cricketTeam(s string)string {switch strings.ToLower(strings.TrimSpace(s)){case "india":return "India men's cricket";case "australia":return "Australia men's cricket";case "new zealand":return "New Zealand men's cricket";case "royal challengers bengaluru","royal challengers bangalore":return "Royal Challengers Bengaluru";case "kolkata knight riders":return "Kolkata Knight Riders"};return ""}
 // eCricScore provides past/upcoming/live matches together in a single, non-paginated response.
 func cricketFeedTeam(s string)string {s=strings.TrimSpace(s); if i:=strings.LastIndex(s," ["); i>=0&&strings.HasSuffix(s,"]"){s=s[:i]}; return cricketTeam(s)}
 func cricketMatches(ctx context.Context,now time.Time)([]sportsMatch,bool){
@@ -108,7 +108,7 @@ func (rt Runtime) sportsTick(ctx context.Context,now time.Time)(sportsReport,err
  save:=func()error{b,e:=json.Marshal(state);if e!=nil{return e}; ok,e:=store.CAS(ctx,raw,string(b));if e!=nil||!ok{return errors.New("sports state conflict")};raw=string(b);return nil}
  if state.Pending{report.Decision="manual_reconciliation_required";return report,nil}; if !state.LastTick.IsZero()&&now.Sub(state.LastTick)<4*time.Minute{report.Decision="duplicate_tick";return report,nil}; state.LastTick=now
  // Persist cricket throttle before calling provider. At most 72 calls/day, even on failures.
- refreshCricket:=state.CricketSource!="cricScore"||state.CricketAt.IsZero()||now.Sub(state.CricketAt)>=20*time.Minute; if refreshCricket {state.CricketSource="cricScore";state.CricketAt=now;state.CricketOK=false;state.Cricket=nil}; if err=save();err!=nil{return report,err}
+ refreshCricket:=state.CricketSource!="cricScore-v2"||state.CricketAt.IsZero()||now.Sub(state.CricketAt)>=20*time.Minute; if refreshCricket {state.CricketSource="cricScore-v2";state.CricketAt=now;state.CricketOK=false;state.Cricket=nil}; if err=save();err!=nil{return report,err}
  if refreshCricket{state.Cricket,state.CricketOK=cricketMatches(ctx,now)}; football,footballOK:=footballMatches(ctx,now); report.FootballOK=footballOK;report.CricketOK=state.CricketOK && now.Sub(state.CricketAt)<25*time.Minute
  footballActive:=activeSports(now,football); var cricketActive []string; if now.Sub(state.CricketAt)<25*time.Minute{cricketActive=activeSports(now,state.Cricket)}
  report.Active=append(footballActive,cricketActive...); active:=len(report.Active)>0
