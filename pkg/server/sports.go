@@ -107,6 +107,7 @@ func (rt Runtime) sportsTick(ctx context.Context,now time.Time)(sportsReport,err
  store:=&catalog.RedisStore{URL:rt.Store.URL,Token:rt.Store.Token,Key:rt.Store.Key+":sports-v1"}; raw,err:=store.Load(ctx);if err!=nil{return report,err}; state:=sportsState{};if raw!=""&&json.Unmarshal([]byte(raw),&state)!=nil{return report,errors.New("invalid sports state")}; report.Promoted=state.Promoted
  save:=func()error{b,e:=json.Marshal(state);if e!=nil{return e}; ok,e:=store.CAS(ctx,raw,string(b));if e!=nil||!ok{return errors.New("sports state conflict")};raw=string(b);return nil}
  if state.Pending{report.Decision="manual_reconciliation_required";return report,nil}
+ if mode=="active" {if err:=rt.staticXperienceOnlyOnce(ctx);err!=nil{fmt.Fprintln(os.Stderr,"static Xperience-only cleanup requires reconciliation");return report,err}}
  // The user reinstalled Sports Streams and authorized restoration. Reconcile once
  // only, and only on the observed 21-addon baseline with Xperience/Trakt first
  // and the unique Sports Streams addon last. Never overwrite other addon order.
@@ -143,4 +144,103 @@ func (rt Runtime) sportsTick(ctx context.Context,now time.Time)(sportsReport,err
  latest,err:=rt.Account.Get(ctx);if err!=nil||!reflect.DeepEqual(latest,original){return report,errors.New("account changed concurrently")}; if rt.Account.BeforeReplace==nil||rt.Account.BeforeReplace(ctx,latest)!=nil{return report,errors.New("backup unavailable")}
  if active{state.BaseOrder=orderHash(original);state.PromotedOrder=orderHash(moved)}; state.Pending=true;if err=save();err!=nil{return report,err}; _=rt.Account.Set(ctx,moved); verified,err:=rt.Account.Get(ctx);if err!=nil||!reflect.DeepEqual(verified,moved){return report,errors.New("write outcome unknown; manual reconciliation required")}
  state.Pending=false;state.Promoted=active;if err=save();err!=nil{return report,err}; report.Promoted=active;report.Changed=true;report.Decision="restored";if active{report.Decision="promoted"};return report,nil
+}
+
+
+// static-only cleanup is the user's explicitly approved, fixed 15-catalog
+// removal. It preserves the installed descriptors, transport URLs, resource
+// declarations, order, and all non-target catalogs. No generic write endpoint.
+func staticXperienceOnlyPlan(original []stremio.Descriptor) ([]stremio.Descriptor, int, error) {
+ targets := map[string]map[[2]string]bool{
+  "org.trakt.215c65f7": {
+   {"movie","history"}:true, {"series","history"}:true,
+   {"movie","watchlist"}:true, {"series","watchlist"}:true,
+   {"movie","collection"}:true, {"series","collection"}:true,
+   {"movie","recommendations"}:true, {"series","recommendations"}:true,
+  },
+  "com.stremio.torrentio.addon": {
+   {"other","torrentio-torbox-torrents"}:true,
+   {"other","torrentio-torbox-usenet"}:true,
+   {"other","torrentio-torbox-webdl"}:true,
+  },
+  "stremio.addons.mediafusion|elfhostedrd.realdebrid": {
+   {"movie","realdebrid_watchlist_movies"}:true,
+   {"series","realdebrid_watchlist_series"}:true,
+  },
+  "com.porfanid.kickass": {{"movie","movie"}:true},
+  "org.cinetorrent": {{"movie","top_movies"}:true},
+ }
+ out := append([]stremio.Descriptor(nil), original...)
+ addonsSeen := map[string]bool{}
+ removed := 0
+ for i, d := range original {
+  id := sportsID(d)
+  wanted, ok := targets[id]
+  if !ok {continue}
+  if addonsSeen[id] {return nil,0,errors.New("duplicate target addon")}
+  addonsSeen[id]=true
+  var manifest map[string]json.RawMessage
+  if json.Unmarshal(d.Manifest,&manifest)!=nil || manifest==nil {return nil,0,errors.New("invalid target manifest")}
+  var rows []json.RawMessage
+  if len(manifest["catalogs"])>0 && json.Unmarshal(manifest["catalogs"],&rows)!=nil {return nil,0,errors.New("invalid target catalogs")}
+  kept:=make([]json.RawMessage,0,len(rows))
+  seen:=map[[2]string]bool{}
+  before:=removed
+  for _, raw:=range rows {
+   var row struct {Type string `json:"type"`; ID string `json:"id"`}
+   if json.Unmarshal(raw,&row)!=nil || row.Type=="" || row.ID=="" {return nil,0,errors.New("invalid target catalog")}
+   key:=[2]string{row.Type,row.ID}
+   if wanted[key] {
+    if seen[key] {return nil,0,errors.New("duplicate target catalog")}
+    seen[key]=true
+    removed++
+   } else {kept=append(kept,raw)}
+  }
+  if removed!=before {
+   b,e:=json.Marshal(kept);if e!=nil{return nil,0,e}
+   manifest["catalogs"]=b
+   b,e=json.Marshal(manifest);if e!=nil{return nil,0,e}
+   out[i].Manifest=b
+  }
+ }
+ if len(addonsSeen)!=len(targets) || (removed!=0 && removed!=15) {return nil,0,errors.New("approved static catalog baseline changed")}
+ if orderHash(out)!=orderHash(original) {return nil,0,errors.New("unexpected addon order or transport change")}
+ return out,removed,nil
+}
+
+// Caller holds the existing account synchronization lock; account mutation
+// requires a saved backup, verified snapshot, and durable one-shot CAS claim.
+func (rt Runtime) staticXperienceOnlyOnce(ctx context.Context) error {
+ if !bridgeMode() || rt.Account.AuthKey=="" || rt.Store==nil {return errors.New("private authenticated bridge required")}
+ guard:=&catalog.RedisStore{URL:rt.Store.URL,Token:rt.Store.Token,Key:rt.Store.Key+":static-xperience-only-v1"}
+ raw,err:=guard.Load(ctx);if err!=nil{return err}
+ if raw=="done" {return nil}
+ if raw!="" {return errors.New("static cleanup needs reconciliation")}
+ original,err:=rt.Account.Get(ctx);if err!=nil{return err}
+ desired,removed,err:=staticXperienceOnlyPlan(original);if err!=nil{return err}
+ _,state,_,visibility,err:=rt.readLayoutStores(ctx);if err!=nil{return err}
+ view,err:=stremio.BuildHomeLayout(desired,state,visibility);if err!=nil{return err}
+ visibleX,visibleSports:=0,0
+ for _,a:=range view.Addons {for _,row:=range a.Rows {if !row.Visible{continue};switch a.ID {
+ case sportsXperience:visibleX++
+ case sportsAddon:if row.ID!="sports_live" || row.Type!="sport" {return errors.New("unexpected sports catalog")};visibleSports++
+ default:return errors.New("unapproved visible static catalog remains")
+ }}}
+ if visibleX!=19 || visibleSports!=1 {return errors.New("unexpected Xperience or sports baseline")}
+ if removed==0 {
+  ok,e:=guard.CAS(ctx,"","done");if e!=nil||!ok{return errors.New("static cleanup guard unavailable")}
+  fmt.Fprintln(os.Stderr,"static Xperience-only catalog layout already correct")
+  return nil
+ }
+ latest,err:=rt.Account.Get(ctx);if err!=nil||!reflect.DeepEqual(latest,original){return errors.New("account changed during static cleanup preview")}
+ if rt.Account.BeforeReplace==nil{return errors.New("account backup unavailable")}
+ if err=rt.Account.BeforeReplace(ctx,latest);err!=nil{return errors.New("account backup failed")}
+ digest,err:=json.Marshal(original);if err!=nil{return err};sum:=sha256.Sum256(digest)
+ claimed:="started:"+hex.EncodeToString(sum[:])
+ ok,err:=guard.CAS(ctx,"",claimed);if err!=nil||!ok{return errors.New("static cleanup guard unavailable")}
+ _=rt.Account.Set(ctx,desired)
+ verified,err:=rt.Account.Get(ctx);if err!=nil||!reflect.DeepEqual(verified,desired){return errors.New("static cleanup outcome unknown; backup retained")}
+ ok,err=guard.CAS(ctx,claimed,"done");if err!=nil||!ok{return errors.New("static cleanup reconciliation required")}
+ fmt.Fprintln(os.Stderr,"static Xperience-only cleanup: 15 catalog entries removed and verified")
+ return nil
 }
