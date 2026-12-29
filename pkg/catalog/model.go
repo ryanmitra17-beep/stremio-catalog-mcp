@@ -36,6 +36,7 @@ type Row struct {
 }
 
 type State struct {
+	OfflineEnabled bool `json:"offline_enabled,omitempty"`
 	Revision       int64            `json:"revision"`
 	Rows           []Row            `json:"rows"`
 	RecentRequests []AppliedRequest `json:"recent_requests,omitempty"`

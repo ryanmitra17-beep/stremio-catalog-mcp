@@ -55,6 +55,7 @@ func BuildManifest(state catalog.State) Manifest {
 		manifest.Name = "Personal Recommendations"
 		manifest.Description = "Private AI-ranked movies and shows. This product uses the TMDB API but is not endorsed or certified by TMDB."
 	}
+	if personal && state.OfflineEnabled { manifest.Resources = append(manifest.Resources, "stream") }
 	return manifest
 }
 

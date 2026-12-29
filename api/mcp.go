@@ -3,6 +3,7 @@ package handler
 import (
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/amxv/stremio-catalog-mcp/pkg/catalog"
 	"github.com/amxv/stremio-catalog-mcp/pkg/server"
@@ -12,6 +13,7 @@ import (
 
 // Handler exposes a stateless MCP endpoint as a Vercel Go Function.
 func Handler(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Query().Get("resource"), "offline-") { server.OfflineHandler(w,r); return }
 	if r.URL.Query().Get("resource") == "recommendations" {
 		server.RecommendationsHandler(w,r)
 		return

@@ -6,23 +6,90 @@
     }
   },
   "rewrites": [
-    { "source": "/recommendations/tick", "destination": "/api/mcp?resource=recommendations" },
-    { "source": "/sports/tick", "destination": "/api/mcp?resource=sports" },
-    { "source": "/tv/setup", "destination": "/api/mcp?resource=tv&action=setup" },
-    { "source": "/tv/setup.js", "destination": "/api/mcp?resource=tv&action=setup-js" },
-    { "source": "/tv/setup.css", "destination": "/api/mcp?resource=tv&action=setup-css" },
-    { "source": "/tv/admin", "destination": "/api/mcp?resource=tv&action=admin" },
-    { "source": "/tv/pair/start", "destination": "/api/mcp?resource=tv&action=pair-start" },
-    { "source": "/tv/pair/status", "destination": "/api/mcp?resource=tv&action=pair-status" },
-    { "source": "/tv/device/token", "destination": "/api/mcp?resource=tv&action=device-token" },
-    { "source": "/tv/device/receipt", "destination": "/api/mcp?resource=tv&action=device-receipt" },
-    { "source": "/mcp", "destination": "/api/mcp" },
-    { "source": "/stremio/:token/manifest.json", "destination": "/api/mcp?token=:token&resource=manifest" },
-    { "source": "/stremio/:token/catalog/:type/:id.json", "destination": "/api/mcp?token=:token&resource=catalog&type=:type&id=:id" },
-    { "source": "/stremio/:token/:version/manifest.json", "destination": "/api/mcp?token=:token&resource=manifest" },
-    { "source": "/stremio/:token/:version/catalog/:type/:id.json", "destination": "/api/mcp?token=:token&resource=catalog&type=:type&id=:id" },
-    { "source": "/.well-known/oauth-protected-resource", "destination": "/api/mcp?keymaster=metadata" },
-    { "source": "/.well-known/oauth-protected-resource/mcp", "destination": "/api/mcp?keymaster=metadata" }
+    {
+      "source": "/offline/open",
+      "destination": "/api/mcp?resource=offline-page"
+    },
+    {
+      "source": "/offline/tick",
+      "destination": "/api/mcp?resource=offline-tick"
+    },
+    {
+      "source": "/stremio/:token/stream/:type/:id.json",
+      "destination": "/api/mcp?resource=offline-stream&token=:token&type=:type&id=:id"
+    },
+    {
+      "source": "/stremio/:token/:version/stream/:type/:id.json",
+      "destination": "/api/mcp?resource=offline-stream&token=:token&type=:type&id=:id"
+    },
+    {
+      "source": "/recommendations/tick",
+      "destination": "/api/mcp?resource=recommendations"
+    },
+    {
+      "source": "/sports/tick",
+      "destination": "/api/mcp?resource=sports"
+    },
+    {
+      "source": "/tv/setup",
+      "destination": "/api/mcp?resource=tv&action=setup"
+    },
+    {
+      "source": "/tv/setup.js",
+      "destination": "/api/mcp?resource=tv&action=setup-js"
+    },
+    {
+      "source": "/tv/setup.css",
+      "destination": "/api/mcp?resource=tv&action=setup-css"
+    },
+    {
+      "source": "/tv/admin",
+      "destination": "/api/mcp?resource=tv&action=admin"
+    },
+    {
+      "source": "/tv/pair/start",
+      "destination": "/api/mcp?resource=tv&action=pair-start"
+    },
+    {
+      "source": "/tv/pair/status",
+      "destination": "/api/mcp?resource=tv&action=pair-status"
+    },
+    {
+      "source": "/tv/device/token",
+      "destination": "/api/mcp?resource=tv&action=device-token"
+    },
+    {
+      "source": "/tv/device/receipt",
+      "destination": "/api/mcp?resource=tv&action=device-receipt"
+    },
+    {
+      "source": "/mcp",
+      "destination": "/api/mcp"
+    },
+    {
+      "source": "/stremio/:token/manifest.json",
+      "destination": "/api/mcp?token=:token&resource=manifest"
+    },
+    {
+      "source": "/stremio/:token/catalog/:type/:id.json",
+      "destination": "/api/mcp?token=:token&resource=catalog&type=:type&id=:id"
+    },
+    {
+      "source": "/stremio/:token/:version/manifest.json",
+      "destination": "/api/mcp?token=:token&resource=manifest"
+    },
+    {
+      "source": "/stremio/:token/:version/catalog/:type/:id.json",
+      "destination": "/api/mcp?token=:token&resource=catalog&type=:type&id=:id"
+    },
+    {
+      "source": "/.well-known/oauth-protected-resource",
+      "destination": "/api/mcp?keymaster=metadata"
+    },
+    {
+      "source": "/.well-known/oauth-protected-resource/mcp",
+      "destination": "/api/mcp?keymaster=metadata"
+    }
   ],
   "git": {
     "deploymentEnabled": false
