@@ -267,3 +267,8 @@ func hasWatchActivity(r HistoryRecord) bool {
 	}
 	return r.State.TimesWatched > 0 || r.State.FlaggedWatched > 0 || r.State.TimeOffset > 0 || strings.TrimSpace(r.State.LastWatched) != ""
 }
+
+// RecommendationActivity excludes saved-only titles and accidental brief starts.
+func RecommendationActivity(r HistoryRecord) bool {
+ return r.State.TimesWatched>0 || r.State.FlaggedWatched>0 || r.State.TimeOffset>=30000 || (r.Type=="series" && watchedBitCount(r.State.Watched)>0)
+}

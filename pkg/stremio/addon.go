@@ -43,11 +43,17 @@ func BuildManifest(state catalog.State) Manifest {
 		Description: "Private catalog rows curated by your MCP agent. Streams and metadata stay with your existing addons.",
 		Resources:   []string{"catalog"}, Types: []string{"movie", "series"}, Catalogs: []Catalog{},
 	}
+	personal := false
 	for _, row := range state.Rows {
+		if strings.HasPrefix(row.ID, "row_personal_") {personal = true}
 		if row.Hidden {
 			continue
 		}
 		manifest.Catalogs = append(manifest.Catalogs, Catalog{Type: row.Type, ID: row.ID, Name: row.Name})
+	}
+	if personal {
+		manifest.Name = "Personal Recommendations"
+		manifest.Description = "Private AI-ranked movies and shows. This product uses the TMDB API but is not endorsed or certified by TMDB."
 	}
 	return manifest
 }

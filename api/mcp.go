@@ -12,6 +12,10 @@ import (
 
 // Handler exposes a stateless MCP endpoint as a Vercel Go Function.
 func Handler(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("resource") == "recommendations" {
+		server.RecommendationsHandler(w,r)
+		return
+	}
 	if r.URL.Query().Get("resource") == "sports" {
 		server.SportsHandler(w, r)
 		return

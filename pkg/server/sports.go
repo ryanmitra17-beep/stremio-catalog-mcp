@@ -38,13 +38,14 @@ type sportsReport struct { Mode string `json:"mode"`; Decision string `json:"dec
 
 // QStash documents HS256, Upstash issuer, exact destination URL, times, and
 // base64url SHA256 body. Neither the JWT nor signing keys are returned/logged.
-func validSportsSignature(jwt string, body []byte, now time.Time, keys ...string) bool {
+func validSportsSignature(jwt string, body []byte, now time.Time, keys ...string) bool { return validCuratorSignature(jwt,body,now,sportsDestination,keys...) }
+func validCuratorSignature(jwt string, body []byte, now time.Time, destination string, keys ...string) bool {
  if len(jwt)>8192 { fmt.Fprintln(os.Stderr,"sports signature: oversized"); return false }; parts:= strings.Split(jwt,"."); if len(parts)!=3 { fmt.Fprintln(os.Stderr,"sports signature: missing or malformed"); return false }
  dec:=base64.RawURLEncoding; h,e:=dec.DecodeString(parts[0]); if e!=nil{fmt.Fprintln(os.Stderr,"sports signature: header encoding");return false}; var header struct{Alg string `json:"alg"`}; if json.Unmarshal(h,&header)!=nil || header.Alg!="HS256" {fmt.Fprintln(os.Stderr,"sports signature: algorithm");return false}
  sig,e:=dec.DecodeString(parts[2]); if e!=nil || len(sig)!=sha256.Size{fmt.Fprintln(os.Stderr,"sports signature: signature encoding");return false}; valid:=false
  for _,key:=range keys { if len(key)<16 {continue}; mac:=hmac.New(sha256.New,[]byte(key)); mac.Write([]byte(parts[0]+"."+parts[1])); if hmac.Equal(sig,mac.Sum(nil)){valid=true} }; if !valid{fmt.Fprintln(os.Stderr,"sports signature: MAC mismatch or missing keys");return false}
  raw,e:=dec.DecodeString(parts[1]); if e!=nil{fmt.Fprintln(os.Stderr,"sports signature: payload encoding");return false}; var claims struct { Iss string `json:"iss"`; Sub string `json:"sub"`; Exp int64 `json:"exp"`; Nbf int64 `json:"nbf"`; Iat int64 `json:"iat"`; Body string `json:"body"` }; if json.Unmarshal(raw,&claims)!=nil{fmt.Fprintln(os.Stderr,"sports signature: payload parsing");return false}
- if claims.Iss!="Upstash" {fmt.Fprintln(os.Stderr,"sports signature: issuer mismatch");return false}; if claims.Sub!=sportsDestination {fmt.Fprintln(os.Stderr,"sports signature: destination mismatch");return false}; if claims.Exp<=now.Unix() {fmt.Fprintln(os.Stderr,"sports signature: expired");return false}; if claims.Nbf>now.Unix()+60 {fmt.Fprintln(os.Stderr,"sports signature: not yet valid");return false}; if claims.Iat>now.Unix()+60 {fmt.Fprintln(os.Stderr,"sports signature: issued in future");return false}
+ if claims.Iss!="Upstash" {fmt.Fprintln(os.Stderr,"sports signature: issuer mismatch");return false}; if claims.Sub!=destination {fmt.Fprintln(os.Stderr,"sports signature: destination mismatch");return false}; if claims.Exp<=now.Unix() {fmt.Fprintln(os.Stderr,"sports signature: expired");return false}; if claims.Nbf>now.Unix()+60 {fmt.Fprintln(os.Stderr,"sports signature: not yet valid");return false}; if claims.Iat>now.Unix()+60 {fmt.Fprintln(os.Stderr,"sports signature: issued in future");return false}
  sum:=sha256.Sum256(body); want:=dec.EncodeToString(sum[:]); ok:=hmac.Equal([]byte(strings.TrimRight(claims.Body,"=")),[]byte(want)); if !ok {fmt.Fprintln(os.Stderr,"sports signature: body mismatch")}; return ok
 }
 
@@ -98,7 +99,12 @@ func sportsID(d stremio.Descriptor)string {var v struct{ID string `json:"id"`}; 
 func orderHash(addons []stremio.Descriptor)string {h:=sha256.New(); for _,d:=range addons{_ = json.NewEncoder(h).Encode([]string{sportsID(d),d.TransportURL})}; return hex.EncodeToString(h.Sum(nil))}
 func sportsMove(addons []stremio.Descriptor,promote bool)([]stremio.Descriptor,error){
  if len(addons)<3{return nil,errors.New("unexpected addon layout")}; pos:=-1; for i,d:=range addons{if sportsID(d)==sportsAddon{if pos!=-1{return nil,errors.New("duplicate sports addon")};pos=i}}; if pos<0{return nil,errors.New("sports addon not installed")}
- if promote && (pos!=len(addons)-1 || sportsID(addons[0])!=sportsXperience || sportsID(addons[1])!=sportsTrakt){return nil,errors.New("manual layout changed; no promotion")}; if !promote && (pos!=0||sportsID(addons[1])!=sportsXperience||sportsID(addons[2])!=sportsTrakt){return nil,errors.New("manual layout changed; no restoration")}
+ start:=0;if !promote{start=1}
+ personalPos:=-1
+ for i,d:=range addons{if sportsID(d)==stremio.AddonID{if personalPos!=-1{return nil,errors.New("duplicate private recommender")};personalPos=i}}
+ if personalPos!=-1{if personalPos!=start{return nil,errors.New("private recommender order changed")};start++}
+ if start+1>=len(addons)||sportsID(addons[start])!=sportsXperience||sportsID(addons[start+1])!=sportsTrakt{return nil,errors.New("manual layout changed")}
+ if promote&&pos!=len(addons)-1||!promote&&pos!=0{return nil,errors.New("sports position changed")}
  out:=make([]stremio.Descriptor,0,len(addons)); if promote{out=append(out,addons[pos]);out=append(out,addons[:pos]...)}else{out=append(out,addons[1:]...);out=append(out,addons[0])}; return out,nil
 }
 func (rt Runtime) sportsTick(ctx context.Context,now time.Time)(sportsReport,error){
