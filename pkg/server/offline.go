@@ -213,6 +213,23 @@ func (rt Runtime) offlineEnable(ctx context.Context)string{
  // A refresh can update the installed manifest automatically, preserving the complete account.
  verified,e:=rt.Account.Get(ctx);if e!=nil||orderHash(verified)!=orderHash(current){return "manifest_refresh_uncertain"}
  if json.Unmarshal(verified[pos].Manifest,&actual)==nil&&reflect.DeepEqual(actual.Resources,expected.Resources)&&reflect.DeepEqual(actual.Catalogs,expected.Catalogs){return "enabled"}
- // Do not overwrite the account if the refresh has not yet propagated.
- return "manifest_refresh_pending"
+ // The signed, tested activation was explicitly approved. Preserve the
+ // descriptor's existing unknown fields and change ONLY resources and version.
+ if json.Unmarshal(verified[pos].Manifest,&actual)!=nil||actual.ID!=expected.ID||actual.Name!=expected.Name||!reflect.DeepEqual(actual.Catalogs,expected.Catalogs)||!reflect.DeepEqual(actual.Types,expected.Types)||!reflect.DeepEqual(actual.Resources,[]string{"catalog"}){return "manifest_mismatch"}
+ latest,e=rt.Account.Get(ctx);if e!=nil||!reflect.DeepEqual(latest,verified){return "account_changed"}
+ if rt.Account.BeforeReplace==nil||rt.Account.BeforeReplace(ctx,latest)!=nil{return "backup_failed"}
+ var manifest map[string]json.RawMessage
+ if json.Unmarshal(latest[pos].Manifest,&manifest)!=nil{return "manifest_mismatch"}
+ manifest["resources"],_=json.Marshal(expected.Resources);manifest["version"],_=json.Marshal(expected.Version)
+ modified,e:=json.Marshal(manifest);if e!=nil{return "manifest_mismatch"}
+ desired:=append([]stremio.Descriptor(nil),latest...);desired[pos].Manifest=modified
+ if orderHash(desired)!=orderHash(latest){return "layout_changed"}
+ guard:=&catalog.RedisStore{URL:rt.Store.URL,Token:rt.Store.Token,Key:rt.Store.Key+":offline-manifest-install-v1"}
+ ok,e=guard.CAS(ctx,"","started");if e!=nil||!ok{return "manifest_install_reconciliation_required"}
+ _=rt.Account.Set(ctx,desired)
+ final,e:=rt.Account.Get(ctx);if e!=nil||orderHash(final)!=orderHash(latest){return "manifest_install_uncertain"}
+ var installed stremio.Manifest
+ if json.Unmarshal(final[pos].Manifest,&installed)!=nil||installed.ID!=expected.ID||installed.Name!=expected.Name||!reflect.DeepEqual(installed.Catalogs,expected.Catalogs)||!reflect.DeepEqual(installed.Resources,expected.Resources)||!reflect.DeepEqual(installed.Types,expected.Types){return "manifest_install_uncertain"}
+ for i:=range final{if i==pos{continue};var a,b struct{Catalogs json.RawMessage `json:"catalogs"`};if json.Unmarshal(final[i].Manifest,&a)!=nil||json.Unmarshal(latest[i].Manifest,&b)!=nil{return "layout_verification_uncertain"};var x,y any;if json.Unmarshal(a.Catalogs,&x)!=nil&&len(a.Catalogs)>0{return "layout_verification_uncertain"};if json.Unmarshal(b.Catalogs,&y)!=nil&&len(b.Catalogs)>0{return "layout_verification_uncertain"};if !reflect.DeepEqual(x,y){return "layout_verification_uncertain"}}
+ _,_=guard.CAS(ctx,"started","verified");return "enabled"
 }
