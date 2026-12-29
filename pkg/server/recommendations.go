@@ -137,10 +137,17 @@ func (rt Runtime) publishRecommendations(ctx context.Context,p recommendationPre
  sportsStore:=&catalog.RedisStore{URL:rt.Store.URL,Token:rt.Store.Token,Key:rt.Store.Key+":sports-v1"}
  sportsRaw,e:=sportsStore.Load(ctx);if e!=nil||sportsRaw==""{return "sports_state_unavailable",false}
  var sports sportsState
- if json.Unmarshal([]byte(sportsRaw),&sports)!=nil||sports.Pending||!sports.ReinstallReconciled{return "sports_reconciliation_required",false}
+ if json.Unmarshal([]byte(sportsRaw),&sports)!=nil||!sports.ReinstallReconciled{return "sports_reconciliation_required",false}
  current,e:=rt.Account.Get(ctx);if e!=nil{return "account_unavailable",false}
  pos:=-1
  for i,d:=range current{if sportsID(d)==stremio.AddonID{if pos!=-1{return "duplicate_recommender",false};pos=i}}
+ // A Stremio refresh may normalize a successful install's manifest. Reconcile
+ // only our own one-shot in-flight installation and only when both exact layout
+ // fingerprints, the configured feed URL and the catalog definitions match.
+ if sports.Pending {
+  if pos<0{return "install_reconciliation_required",false}
+  return rt.reconcilePersonalInstall(ctx,sportsStore,sportsRaw,sports,current,pos,p)
+ }
  // Require the established baseline and exact promoted hash when applicable.
  other,e:=sportsMove(current,!sports.Promoted);if e!=nil{return "layout_changed",false}
  if sports.Promoted&&(orderHash(current)!=sports.PromotedOrder||orderHash(other)!=sports.BaseOrder){return "layout_changed",false}
@@ -180,6 +187,29 @@ func (rt Runtime) publishRecommendations(ctx context.Context,p recommendationPre
  verified,e:=rt.Account.Get(ctx)
  if e!=nil||!reflect.DeepEqual(verified,desired){return "install_outcome_uncertain",false}
  sports.Pending=false;done,_:=json.Marshal(sports);ok,e=sportsStore.CAS(ctx,string(pending),string(done));if e!=nil||!ok{return "sports_reconciliation_required",false}
+ _,_=guard.CAS(ctx,"started","verified")
+ return "updated",true
+}
+
+func (rt Runtime) reconcilePersonalInstall(ctx context.Context,sportsStore *catalog.RedisStore,sportsRaw string,sports sportsState,current []stremio.Descriptor,pos int,p recommendationPreview)(string,bool){
+ guard:=&catalog.RedisStore{URL:rt.Store.URL,Token:rt.Store.Token,Key:rt.Store.Key+":personal-install-v1"}
+ g,e:=guard.Load(ctx);if e!=nil||g!="started"||len(current)!=22{return "install_reconciliation_required",false}
+ want:=0;if sports.Promoted{want=1};if pos!=want{return "install_reconciliation_required",false}
+ manifestURL,e:=stremio.ManifestURL(rt.BaseURL,rt.FeedToken)
+ if e!=nil||current[pos].TransportURL!=manifestURL{return "feed_mismatch",false}
+ inverse,e:=sportsMove(current,!sports.Promoted);if e!=nil{return "layout_changed",false}
+ base,promoted:=orderHash(current),orderHash(inverse);if sports.Promoted{base,promoted=promoted,base}
+ if base!=sports.BaseOrder||promoted!=sports.PromotedOrder{return "layout_changed",false}
+ stored,e:=rt.Manager.Read(ctx);if e!=nil{return "storage_unavailable",false}
+ rows:=[]catalog.Row{};for _,r:=range stored.Rows{if strings.HasPrefix(r.ID,"row_personal_"){rows=append(rows,r)}else if !r.Hidden{return "unrelated_custom_rows",false}}
+ if !reflect.DeepEqual(rows,p.Rows){return "stored_rows_mismatch",false}
+ expected:=stremio.BuildManifest(stored)
+ var installed stremio.Manifest
+ if json.Unmarshal(current[pos].Manifest,&installed)!=nil||installed.ID!=expected.ID||installed.Name!=expected.Name||!reflect.DeepEqual(installed.Catalogs,expected.Catalogs)||!reflect.DeepEqual(installed.Resources,expected.Resources)||!reflect.DeepEqual(installed.Types,expected.Types){return "manifest_mismatch",false}
+ // Read once more before clearing the shared pending flag. No account write is needed.
+ latest,e:=rt.Account.Get(ctx);if e!=nil||orderHash(latest)!=orderHash(current){return "account_changed",false}
+ sports.Pending=false;done,_:=json.Marshal(sports)
+ ok,e:=sportsStore.CAS(ctx,sportsRaw,string(done));if e!=nil||!ok{return "sports_conflict",false}
  _,_=guard.CAS(ctx,"started","verified")
  return "updated",true
 }
