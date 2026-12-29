@@ -89,7 +89,13 @@ func offlineLink(ctx context.Context,key string,c offlineChoice)(string,error){
   var envelope struct{Success bool `json:"success"`;Data json.RawMessage `json:"data"`}
   if json.NewDecoder(io.LimitReader(res.Body,1<<20)).Decode(&envelope)!=nil||!envelope.Success||json.Unmarshal(envelope.Data,&link)!=nil{return fail("invalid_response")}
  }else{return fail(fmt.Sprintf("http_%d",res.StatusCode))}
- u,e:=url.Parse(link);if e!=nil||u.Scheme!="https"||u.User!=nil||u.Hostname()==""||u.Port()!=""||strings.Contains(link,key)||strings.Contains(link,url.QueryEscape(key)){return fail("unsafe_link")}
+ if link==""{return fail("empty_link")}
+ u,e:=url.Parse(link);if e!=nil{return fail("url_parse")}
+ if u.Scheme!="https"{return fail("non_https")}
+ if u.User!=nil{return fail("userinfo_present")}
+ if u.Hostname()==""{return fail("missing_host")}
+ if u.Port()!=""&&u.Port()!="443"{return fail("nonstandard_port")}
+ if strings.Contains(link,key)||strings.Contains(link,url.QueryEscape(key)){return fail("credential_in_link")}
  decoded,e:=url.QueryUnescape(link);if e!=nil||strings.Contains(decoded,key){return fail("credential_in_link")}
  // The authenticated TorBox API is the sole source of this URL. CDN regions
  // can use separate public domains. No arbitrary user URL is accepted or fetched.
