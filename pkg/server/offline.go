@@ -6,6 +6,7 @@ import (
  "crypto/sha256"
  "encoding/hex"
  "encoding/json"
+ "encoding/xml"
  "errors"
  "fmt"
  "html/template"
@@ -76,34 +77,81 @@ func offlineValid(key,kind,id,exp,sig string,now time.Time)bool{
  n,e:=strconv.ParseInt(exp,10,64);if e!=nil||key==""||n<now.Unix()||n>now.Add(2*time.Hour).Unix(){return false}
  return hmac.Equal([]byte(sig),[]byte(offlineMAC(key,kind,id,exp)))
 }
-func offlineLink(ctx context.Context,key string,c offlineChoice)(string,error){
- fail:=func(code string)(string,error){fmt.Fprintln(os.Stderr,"offline link stage:",code);return "",offlineErr}
- endpoint,param:=offlineKind(c.Item.Kind);if endpoint==""{return fail("invalid_kind")}
- // Ask TorBox for its documented redirect and capture only the Location header.
- // Never follow it on Vercel and never return the API-key-bearing request URL.
- q:=url.Values{"token":{key},param:{strconv.FormatInt(c.Item.ID,10)},"file_id":{strconv.FormatInt(c.File.ID,10)},"append_name":{"true"},"redirect":{"true"}}
- req,e:=http.NewRequestWithContext(ctx,http.MethodGet,offlineAPI+endpoint+"/requestdl?"+q.Encode(),nil);if e!=nil{return fail("request")}
- res,e:=offlineClient.Do(req);if e!=nil{return fail("connection")};defer res.Body.Close()
- var link string
- if res.StatusCode>=300&&res.StatusCode<400 {link=res.Header.Get("Location")}else if res.StatusCode==200 {
-  var envelope struct{Success bool `json:"success"`;Data json.RawMessage `json:"data"`}
-  if json.NewDecoder(io.LimitReader(res.Body,1<<20)).Decode(&envelope)!=nil||!envelope.Success||json.Unmarshal(envelope.Data,&link)!=nil{return fail("invalid_response")}
- }else{return fail(fmt.Sprintf("http_%d",res.StatusCode))}
- if link==""{return fail("empty_link")}
- u,e:=url.Parse(link);if e!=nil{return fail("url_parse")}
- if u.Scheme!="https"{return fail("non_https")}
- if u.User!=nil{return fail("userinfo_present")}
- if u.Hostname()==""{return fail("missing_host")}
- if u.Port()!=""&&u.Port()!="443"{return fail("nonstandard_port")}
- if strings.Contains(link,key)||strings.Contains(link,url.QueryEscape(key)){return fail("credential_in_link")}
- decoded,e:=url.QueryUnescape(link);if e!=nil||strings.Contains(decoded,key){return fail("credential_in_link")}
- // The authenticated TorBox API is the sole source of this URL. CDN regions
- // can use separate public domains. No arbitrary user URL is accepted or fetched.
- host:=strings.ToLower(u.Hostname())
- if host=="api.torbox.app"||!regexp.MustCompile(`^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$`).MatchString(host)||strings.HasSuffix(host,".local")||strings.HasSuffix(host,".internal")||strings.HasSuffix(host,".localhost"){return fail("unsafe_host")}
- return link,nil
+const offlineDAVOrigin = "https://webdav.torbox.app"
+type offlineDAVEntry struct { URL *url.URL; Name string; Directory bool; Size int64 }
+type offlineDAVResponse struct {
+ Href string `xml:"href"`
+ Propstats []struct {
+  Status string `xml:"status"`
+  Prop struct {
+   DisplayName string `xml:"displayname"`
+   Length string `xml:"getcontentlength"`
+   Resource struct { Collection *struct{} `xml:"collection"` } `xml:"resourcetype"`
+  } `xml:"prop"`
+ } `xml:"propstat"`
 }
-var offlinePage=template.Must(template.New("offline").Parse(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Download for offline</title><style>body{background:#13161b;color:#f4f5f6;font:16px system-ui;margin:0}main{max-width:560px;margin:auto;padding:32px 22px}h1{font-size:27px;line-height:1.2}p,small{color:#b8bfc9;line-height:1.55}label.file{display:flex;gap:12px;align-items:center;border:1px solid #3a424e;border-radius:12px;padding:15px;margin:10px 0;overflow-wrap:anywhere}input{accent-color:#a7bfff}button,.button{display:block;background:#a7bfff;color:#111827;padding:15px;border:0;border-radius:12px;text-align:center;font:600 16px system-ui;width:100%;box-sizing:border-box;margin-top:20px;text-decoration:none}.notice{border:1px solid #3a424e;padding:16px;border-radius:12px}code{overflow-wrap:anywhere;font-size:12px}</style><main><h1>Download for offline</h1>{{if .Error}}<p class="notice">{{.Error}}</p>{{else if .Link}}<p>Ready for VLC: {{.Title}}</p><a class="button" href="{{.Link}}" rel="noreferrer">Download file</a><p>On iPad or iPhone, touch and hold the button and copy its link. Open VLC, go to Network → Downloads, paste the link and start the download. The file is saved locally in VLC. Use the link promptly.</p>{{else}}<p>{{.Title}}</p>{{if .Choices}}<form method="post" action="{{.Action}}"><p>Select one completed video from your existing TorBox library.</p>{{range .Choices}}<label class="file"><input type="radio" name="file" value="{{.Value}}" required><span>{{.Name}}<br><small>{{.Size}}</small></span></label>{{end}}<label><input type="checkbox" name="permission" value="yes" required> I have permission to download this file.</label><button type="submit">Prepare download link</button></form>{{else}}<p class="notice">No matching completed video is available in your existing TorBox library. Nothing has been added or downloaded.</p>{{end}}{{end}}</main></html>`))
+func offlineDAVURL(base *url.URL, href,key string)(*url.URL,bool){
+ if href==""||strings.Contains(href,key)||strings.Contains(href,url.QueryEscape(key)){return nil,false}
+ h,e:=url.Parse(href);if e!=nil{return nil,false};u:=base.ResolveReference(h)
+ if u.Scheme!="https"||u.Host!="webdav.torbox.app"||u.User!=nil||u.RawQuery!=""||u.Fragment!=""||strings.Contains(u.Path,key)||strings.Contains(u.String(),key){return nil,false}
+ if strings.ContainsAny(u.Path,"\r\n\x00")||strings.Contains(u.Path,"\\"){return nil,false}
+ return u,true
+}
+func offlineDAVList(ctx context.Context,key string,dir *url.URL,depth string)([]offlineDAVEntry,error){
+ if _,ok:=offlineDAVURL(dir,dir.String(),key);!ok{return nil,offlineErr}
+ req,e:=http.NewRequestWithContext(ctx,"PROPFIND",dir.String(),strings.NewReader(`<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:displayname/><d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>`));if e!=nil{return nil,offlineErr}
+ req.SetBasicAuth("torbox",key);req.Header.Set("Depth",depth);req.Header.Set("Content-Type","application/xml; charset=utf-8")
+ res,e:=offlineClient.Do(req);if e!=nil{fmt.Fprintln(os.Stderr,"offline dav: connection");return nil,offlineErr};defer res.Body.Close()
+ if res.StatusCode!=207{fmt.Fprintf(os.Stderr,"offline dav: http_%d\n",res.StatusCode);return nil,offlineErr}
+ var body struct{ Responses []offlineDAVResponse `xml:"response"` }
+ if xml.NewDecoder(io.LimitReader(res.Body,6<<20)).Decode(&body)!=nil{fmt.Fprintln(os.Stderr,"offline dav: invalid_xml");return nil,offlineErr}
+ entries:=[]offlineDAVEntry{}
+ for _,r:=range body.Responses {u,ok:=offlineDAVURL(dir,r.Href,key);if !ok{continue}
+ for _,p:=range r.Propstats{if !strings.Contains(p.Status," 200 "){continue}
+  size,_:=strconv.ParseInt(strings.TrimSpace(p.Prop.Length),10,64)
+  name:=p.Prop.DisplayName;if name==""{name=path.Base(strings.TrimSuffix(u.Path,"/"))}
+  entries=append(entries,offlineDAVEntry{u,name,p.Prop.Resource.Collection!=nil,size});break
+ }}
+ return entries,nil
+}
+func offlineDAVName(s string)string{return strings.ToLower(strings.TrimSpace(path.Base(strings.ReplaceAll(s,"\\","/"))))}
+func offlineDAVCandidate(c offlineChoice,e offlineDAVEntry)bool {
+ if e.Directory||e.Size!=c.File.Size{return false}
+ name:=offlineDAVName(e.Name);alternate:=offlineDAVName(e.URL.Path)
+ return name==offlineDAVName(c.Name)||name==offlineDAVName(c.File.Name)||alternate==offlineDAVName(c.Name)||alternate==offlineDAVName(c.File.Name)
+}
+func offlineDAVFolder(c offlineChoice,e offlineDAVEntry)bool{
+ if !e.Directory{return false};n:=offlineDAVName(e.Name);p:=offlineDAVName(e.URL.Path)
+ if n==offlineDAVName(c.Item.Name)||p==offlineDAVName(c.Item.Name){return true}
+ parent:=offlineDAVName(path.Dir(c.File.Name))
+ if parent!="."&&parent!=""&&(n==parent||p==parent){return true}
+ switch n{case "torrents","torrent","usenet","web downloads","webdl","downloads","all","all downloads","files":return true}
+ return false
+}
+func offlineLink(ctx context.Context,key string,c offlineChoice)(string,error){
+ root,_:=url.Parse(offlineDAVOrigin+"/")
+ queue:=[]*url.URL{root};seen:=map[string]bool{};matches:=map[string]*url.URL{}
+ // Read only shallow directory metadata, and traverse known library folders
+ // or the exact existing matched item's folder. Never read media bytes.
+ for len(queue)>0&&len(seen)<8{
+  u:=queue[0];queue=queue[1:];if seen[u.String()]{continue};seen[u.String()]=true
+  entries,e:=offlineDAVList(ctx,key,u,"1");if e!=nil{return "",e}
+  for _,entry:=range entries{
+   if offlineDAVCandidate(c,entry){matches[entry.URL.String()]=entry.URL}
+   if offlineDAVFolder(c,entry)&&strings.TrimSuffix(entry.URL.Path,"/")!=strings.TrimSuffix(u.Path,"/"){
+    v:=*entry.URL;if !strings.HasSuffix(v.Path,"/"){v.Path+="/";v.RawPath=""};if !seen[v.String()]{queue=append(queue,&v)}
+   }
+  }
+  if len(matches)>0{break}
+ }
+ if len(matches)!=1{fmt.Fprintln(os.Stderr,"offline dav: matching_file_unavailable_or_ambiguous");return "",offlineErr}
+ for _,u:=range matches{
+  entries,e:=offlineDAVList(ctx,key,u,"0");if e!=nil{return "",e}
+  for _,entry:=range entries{if entry.URL.String()==u.String()&&offlineDAVCandidate(c,entry){return u.String(),nil}}
+ }
+ fmt.Fprintln(os.Stderr,"offline dav: file_metadata_mismatch");return "",offlineErr
+}
+var offlinePage=template.Must(template.New("offline").Parse(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Download for offline</title><style>body{background:#13161b;color:#f4f5f6;font:16px system-ui;margin:0}main{max-width:560px;margin:auto;padding:32px 22px}h1{font-size:27px;line-height:1.2}p,small{color:#b8bfc9;line-height:1.55}label.file{display:flex;gap:12px;align-items:center;border:1px solid #3a424e;border-radius:12px;padding:15px;margin:10px 0;overflow-wrap:anywhere}input{accent-color:#a7bfff}button,.button{display:block;background:#a7bfff;color:#111827;padding:15px;border:0;border-radius:12px;text-align:center;font:600 16px system-ui;width:100%;box-sizing:border-box;margin-top:20px;text-decoration:none}.notice{border:1px solid #3a424e;padding:16px;border-radius:12px}code{overflow-wrap:anywhere;font-size:12px}</style><main><h1>Download for offline</h1>{{if .Error}}<p class="notice">{{.Error}}</p>{{else if .Link}}<p>Ready to save: {{.Title}}</p><a class="button" href="{{.Link}}" rel="noreferrer">Open secure WebDAV file</a><p>Safari may ask for your TorBox email and password. Enter them only on webdav.torbox.app. Touch and hold the link and choose Download Linked File if available. After downloading, open Files → Downloads and move the video to On My iPad (or On My iPhone) → VLC. You can then play it offline in VLC. No account credential is included in the link.</p>{{else}}<p>{{.Title}}</p>{{if .Choices}}<form method="post" action="{{.Action}}"><p>Select one completed video from your existing TorBox library.</p>{{range .Choices}}<label class="file"><input type="radio" name="file" value="{{.Value}}" required><span>{{.Name}}<br><small>{{.Size}}</small></span></label>{{end}}<label><input type="checkbox" name="permission" value="yes" required> I have permission to download this file.</label><button type="submit">Prepare secure file link</button></form>{{else}}<p class="notice">No matching completed video is available in your existing TorBox library. Nothing has been added or downloaded.</p>{{end}}{{end}}</main></html>`))
 type offlinePageData struct{Title,Link,Error,Action string;Choices []offlineChoice}
 func offlineRender(w http.ResponseWriter,data offlinePageData){w.Header().Set("Content-Type","text/html; charset=utf-8");_ = offlinePage.Execute(w,data)}
 func OfflineHandler(w http.ResponseWriter,r *http.Request){
@@ -119,7 +167,7 @@ func OfflineHandler(w http.ResponseWriter,r *http.Request){
  state,e:=rt.Manager.Read(r.Context());if e!=nil||!state.OfflineEnabled{http.NotFound(w,r);return}
  exp:=strconv.FormatInt(time.Now().Add(90*time.Minute).Unix(),10)
  params:=url.Values{"type":{kind},"id":{id},"exp":{exp},"sig":{offlineMAC(rt.FeedToken,kind,id,exp)}}
- w.Header().Set("Content-Type","application/json");_ = json.NewEncoder(w).Encode(map[string]any{"streams":[]map[string]string{{"name":"Download for Offline","description":"Existing TorBox files • VLC on iPad/iPhone","externalUrl":strings.TrimRight(rt.BaseURL,"/")+"/offline/open?"+params.Encode()}}});return
+ w.Header().Set("Content-Type","application/json");_ = json.NewEncoder(w).Encode(map[string]any{"streams":[]map[string]string{{"name":"Download for Offline","description":"Existing TorBox files • Save to VLC on iPad/iPhone","externalUrl":strings.TrimRight(rt.BaseURL,"/")+"/offline/open?"+params.Encode()}}});return
  }
  if resource!="offline-page"||!offlineValid(rt.FeedToken,kind,id,q.Get("exp"),q.Get("sig"),time.Now())||(r.Method!="GET"&&r.Method!="POST"){http.NotFound(w,r);return}
  state,e:=rt.Manager.Read(r.Context());if e!=nil||!state.OfflineEnabled{http.NotFound(w,r);return}
@@ -141,7 +189,7 @@ func offlineTick(w http.ResponseWriter,r *http.Request,rt Runtime){
  ctx,cancel:=context.WithTimeout(r.Context(),50*time.Second);defer cancel()
  key:=strings.TrimSpace(os.Getenv("TORBOX_OFFLINE_API_KEY"))
  if rt.Store!=nil&&bridgeMode()&&key!=""{
- marker:=rt.Store.Key+":offline-preview-v1"
+ marker:=rt.Store.Key+":offline-webdav-preview-v1"
  switch input.Mode{case "preview":choices,e:=offlineSearch(ctx,key,input.Query,nil);if e==nil{count=len(choices);if count>0{if _,e=offlineLink(ctx,key,choices[0]);e!=nil{result="link_test_failed"}else if _,e=rt.Store.Do(ctx,"SET",marker,"verified","EX",7200);e==nil{result="preview_ready"}}else{result="no_completed_files"}}else{result="provider_unavailable"}
  case "active":raw,e:=rt.Store.Do(ctx,"GET",marker);if e==nil&&string(raw)==`"verified"`{result=rt.offlineEnable(ctx)}else{result="preview_required"}}
  }
