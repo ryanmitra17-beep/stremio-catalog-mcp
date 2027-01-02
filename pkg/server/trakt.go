@@ -15,6 +15,8 @@ import (
  "net/http"
  "net/url"
  "os"
+ "sort"
+ "fmt"
  "strings"
  "time"
 
@@ -92,11 +94,12 @@ func TraktHandler(w http.ResponseWriter,r *http.Request) {
  if r.URL.Query().Get("action")=="setup" {
   if r.Method==http.MethodGet{
    w.Header().Set("Content-Type","text/html; charset=utf-8")
-   io.WriteString(w,`<!doctype html><html lang="en"><meta charset="utf-8"><title>Connect Trakt</title><h1>Connect your private Trakt account</h1><p>Read-only viewing history for Personal Recommendations. Enter the private setup key configured in Vercel.</p><form method="post" action="/trakt/setup"><label>Setup key <input name="key" type="password" required autocomplete="off"></label><button>Connect Trakt</button></form></html>`);return
+   io.WriteString(w,`<!doctype html><html lang="en"><meta charset="utf-8"><title>Connect Trakt</title><h1>Connect your private Trakt account</h1><p>Read-only viewing history for Personal Recommendations. Enter the private setup key configured in Vercel.</p><form method="post" action="/trakt/setup"><label>Setup key <input name="key" type="password" required autocomplete="off"></label><button name="intent" value="connect">Connect Trakt</button> <button name="intent" value="preview">Preview next episodes</button></form></html>`);return
   }
   if r.Method!=http.MethodPost{w.WriteHeader(405);return}
   r.Body=http.MaxBytesReader(w,r.Body,2048)
   if r.ParseForm()!=nil || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("key")),[]byte(c.setupKey))!=1{http.Error(w,"Unauthorized",401);return}
+  if r.PostForm.Get("intent")=="preview"{c.preview(w,ctx);return}
   old,e:=c.tokenStore().Load(ctx);if e!=nil{http.Error(w,"Setup unavailable",503);return};if old!=""{http.Error(w,"Already connected; use a controlled reset to reconnect",409);return}
   state,e:=traktRandom();if e!=nil{http.Error(w,"Setup unavailable",503);return};verifier,e:=traktRandom();if e!=nil{http.Error(w,"Setup unavailable",503);return}
   enc,e:=c.seal([]byte(verifier));if e!=nil{http.Error(w,"Setup unavailable",503);return}
@@ -154,3 +157,23 @@ func (c traktConfig) watched(ctx context.Context) ([]traktWatch,error) {
  if e=c.request(ctx,"GET","https://api.trakt.tv/sync/watched/shows?extended=noseasons",access,nil,&shows);e!=nil{return nil,e}
  return normalizeTraktWatched(movies,shows),nil
 }
+
+ // Preview up to five recently watched shows from Trakt's own episode-progress
+ // endpoint. This never writes to Trakt or Stremio.
+ func (c traktConfig) preview(w http.ResponseWriter,ctx context.Context) {
+  access,e:=c.access(ctx);if e!=nil{http.Error(w,"Trakt connection unavailable",503);return}
+  var shows []traktWatchedItem
+  if c.request(ctx,"GET","https://api.trakt.tv/sync/watched/shows?extended=noseasons",access,nil,&shows)!=nil{http.Error(w,"Trakt history unavailable",503);return}
+  sort.Slice(shows,func(i,j int)bool{return shows[i].LastWatched.After(shows[j].LastWatched)})
+  w.Header().Set("Content-Type","text/plain; charset=utf-8")
+  fmt.Fprintln(w,"Episode continuity preview — Trakt only. No Stremio watch state changed.")
+  count:=0;seen:=map[string]bool{}
+  for _,s:=range shows {
+   id:=s.Show.IDs.IMDb
+   if !catalog.ValidIMDbID(id)||seen[id]{continue};seen[id]=true
+   var p struct{Next *struct{Season int `json:"season"`; Number int `json:"number"`} `json:"next_episode"`}
+   if c.request(ctx,"GET","https://api.trakt.tv/shows/"+id+"/progress/watched",access,nil,&p)!=nil{fmt.Fprintf(w,"%s — progress unavailable\n",id)}else if p.Next!=nil&&p.Next.Season>0&&p.Next.Number>0{fmt.Fprintf(w,"%s — next: season %d, episode %d\n",id,p.Next.Season,p.Next.Number)}else{fmt.Fprintf(w,"%s — no confirmed next regular episode\n",id)}
+   count++;if count>=5{break}
+  }
+  if count==0{fmt.Fprintln(w,"No recent shows with verified IMDb IDs yet.")}
+ }
