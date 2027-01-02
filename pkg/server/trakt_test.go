@@ -24,3 +24,12 @@ func TestNormalizeTraktWatched(t *testing.T) {
  r:=normalizeTraktWatched(movies,shows)
  if len(r)!=2||r[0].Kind!="movie"||r[0].ID!="tt1234567"||r[1].Kind!="series"||r[1].ID!="tt7654321"||!r[1].At.After(r[0].At)||r[0].At.Equal(time.Time{}){t.Fatal("incorrect watched normalization")}
 }
+
+func TestTraktRejectMalformedCiphertext(t *testing.T) {
+ c := traktConfig{clientID: "test-client", setupKey: "test-key-only-not-a-real-credential-1234567890"}
+ for _, invalid := range []string{"", "!", "AA", "YWJjZGVmZ2hpamts"} {
+  if _, err := c.open(invalid); err == nil {
+   t.Fatalf("malformed ciphertext accepted")
+  }
+ }
+}
