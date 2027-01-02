@@ -24,6 +24,8 @@ type recommendationPreview struct {
  At time.Time `json:"at"`
  Seeds int `json:"seeds"`
  TraktWatches int `json:"trakt_watches,omitempty"`
+ TraktWatchlist int `json:"trakt_watchlist,omitempty"`
+ WatchlistSeeds int `json:"watchlist_seeds,omitempty"`
  Candidates int `json:"candidates"`
  Rows []catalog.Row `json:"rows"`
 }
@@ -32,6 +34,8 @@ type recommendationReport struct {
  Result string `json:"result"`
  Seeds int `json:"seed_count"`
  TraktWatches int `json:"trakt_watch_count,omitempty"`
+ TraktWatchlist int `json:"trakt_watchlist_count,omitempty"`
+ WatchlistSeeds int `json:"watchlist_seed_count,omitempty"`
  Candidates int `json:"candidate_count"`
  Rows map[string]int `json:"row_counts,omitempty"`
  Installed bool `json:"installed"`
@@ -53,6 +57,47 @@ func RecommendationsHandler(w http.ResponseWriter,r *http.Request) {
  _,_=w.Write(encoded)
 }
 
+
+type recommendationSignal struct {
+ ID,Kind string
+ Weight float64
+ At time.Time
+ Watchlist bool
+}
+
+// Reserve up to four of the existing twelve seed slots for explicit interest.
+// Keep at least eight viewing-history slots when enough history is present.
+// Never allow a saved title to replace its stronger watched signal.
+func chooseRecommendationSignals(watches []recommendationSignal, interests []traktWatch, now time.Time) []recommendationSignal {
+ sort.Slice(watches,func(i,j int)bool{if watches[i].At.Equal(watches[j].At){return watches[i].ID<watches[j].ID};return watches[i].At.After(watches[j].At)})
+ sort.Slice(interests,func(i,j int)bool{if interests[i].At.Equal(interests[j].At){return interests[i].ID<interests[j].ID};return interests[i].At.After(interests[j].At)})
+ watchedIDs:=map[string]bool{}
+ for _,s:=range watches{watchedIDs[s.ID]=true}
+ chosen:=[]recommendationSignal{}
+ seen:=map[string]bool{}
+ byKind:=map[string]int{}
+ add:=func(s recommendationSignal)bool{
+  if len(chosen)>=12||byKind[s.Kind]>=7||seen[s.ID]{return false}
+  chosen=append(chosen,s);byKind[s.Kind]++;seen[s.ID]=true;return true
+ }
+ for _,s:=range watches{if len(chosen)>=8{break};add(s)}
+ interestByKind:=map[string]int{}
+ interestCount:=0
+ for _,s:=range interests{
+  if interestCount>=4{break}
+  if watchedIDs[s.ID]||interestByKind[s.Kind]>=2{continue}
+  age:=math.Max(0,now.Sub(s.At).Hours()/24)
+  // A recent explicit interest is at most 0.30, below meaningful viewing.
+  if add(recommendationSignal{ID:s.ID,Kind:s.Kind,Weight:0.15+0.15*math.Exp(-age/90),At:s.At,Watchlist:true}){
+   interestCount++;interestByKind[s.Kind]++
+  }
+ }
+ // If the watchlist is empty or overlaps history, fill the remaining slots
+ // using the same recency / per-kind limits as the original ranking.
+ for _,s:=range watches{if len(chosen)>=12{break};add(s)}
+ return chosen
+}
+
 func (rt Runtime) recommendationBuild(ctx context.Context,now time.Time)(recommendationPreview,string){
  p:=recommendationPreview{At:now}
  c,e:=recommend.FromEnv();if e!=nil{return p,"credentials_not_configured"}
@@ -65,8 +110,8 @@ func (rt Runtime) recommendationBuild(ctx context.Context,now time.Time)(recomme
  ids:=[]string{};for _,s:=range stamps[:min(100,len(stamps))]{ids=append(ids,s.ID)}
  if len(ids)==0{return p,"insufficient_history"}
  records,e:=h.Get(ctx,ids);if e!=nil{return p,"history_unavailable"}
- type watched struct{ID,Kind string;Weight float64;At time.Time}
- watches:=[]watched{}
+ watches:=[]recommendationSignal{}
+ var interests []traktWatch
  for _,r:=range records {
   if !catalog.ValidIMDbID(r.ID)||!catalog.ValidType(r.Type)||stremio.IsClearedHistoryItem(r){continue}
   s:=r.State
@@ -76,29 +121,29 @@ func (rt Runtime) recommendationBuild(ctx context.Context,now time.Time)(recomme
   age:=math.Max(0,now.Sub(at).Hours()/24)
   weight:=0.45+0.55*math.Exp(-age/60)
   if s.TimesWatched==0&&s.FlaggedWatched==0&&s.Watched=="" {weight*=0.75}
-  watches=append(watches,watched{r.ID,r.Type,weight,at})
+  watches=append(watches,recommendationSignal{ID:r.ID,Kind:r.Type,Weight:weight,At:at})
  }
  // Opt-in only: failed Trakt reads preserve the last valid recommendation rows.
  if os.Getenv("TRAKT_HISTORY_ENABLED")=="true" {
   tc,ok:=traktFromEnv(rt);if !ok{return p,"trakt_not_configured"}
   history,err:=tc.watched(ctx);if err!=nil{return p,"trakt_history_unavailable"}
   p.TraktWatches=len(history)
-  byID:=map[string]watched{}
+  interests,err=tc.watchlist(ctx);if err!=nil{return p,"trakt_watchlist_unavailable"}
+  p.TraktWatchlist=len(interests)
+  byID:=map[string]recommendationSignal{}
   for _,s:=range watches{byID[s.ID]=s}
   for _,s:=range history{
    excluded[s.ID]=true
    age:=math.Max(0,now.Sub(s.At).Hours()/24)
    weight:=0.45+0.55*math.Exp(-age/60)
-   previous,exists:=byID[s.ID];if !exists||s.At.After(previous.At){byID[s.ID]=watched{s.ID,s.Kind,weight,s.At}}
+   previous,exists:=byID[s.ID];if !exists||s.At.After(previous.At){byID[s.ID]=recommendationSignal{ID:s.ID,Kind:s.Kind,Weight:weight,At:s.At}}
   }
   watches=nil;for _,s:=range byID{watches=append(watches,s)}
  }
- sort.Slice(watches,func(i,j int)bool{if watches[i].At.Equal(watches[j].At){return watches[i].ID<watches[j].ID};return watches[i].At.After(watches[j].At)})
- chosen:=[]watched{};byKind:=map[string]int{}
- for _,s:=range watches{if byKind[s.Kind]>=7{continue};chosen=append(chosen,s);byKind[s.Kind]++;if len(chosen)>=12{break}}
+ chosen:=chooseRecommendationSignals(watches,interests,now)
  seedResults:=make([]recommend.Seed,len(chosen))
  recommend.ForEach(len(chosen),6,func(i int){s:=chosen[i];t,e:=c.Find(ctx,s.Kind,s.ID);if e==nil{seedResults[i]=recommend.Seed{Title:t,Weight:s.Weight}}})
- seeds:=[]recommend.Seed{};for _,s:=range seedResults{if s.Title.ID>0{seeds=append(seeds,s)}}
+ seeds:=[]recommend.Seed{};for i,s:=range seedResults{if s.Title.ID>0{seeds=append(seeds,s);if chosen[i].Watchlist{p.WatchlistSeeds++}}}
  p.Seeds=len(seeds);if p.Seeds<2{return p,"insufficient_resolved_history"}
  pool,e:=c.Pool(ctx,seeds,nil,now);if e!=nil{return p,"candidate_pool_unavailable"}
  // Resolve IDs concurrently before ranking, then exclude the user's entire library.
@@ -128,7 +173,7 @@ func usableRecommendations(p recommendationPreview)bool{
 func (rt Runtime) recommendationTick(ctx context.Context,mode string,now time.Time) recommendationReport{
  report:=recommendationReport{Mode:mode,Result:"unavailable"}
  if rt.Store==nil||!bridgeMode(){return report}
- cacheVersion:=":personal-preview-v1";if os.Getenv("TRAKT_HISTORY_ENABLED")=="true"{cacheVersion=":personal-preview-trakt-v1"}
+ cacheVersion:=":personal-preview-v1";if os.Getenv("TRAKT_HISTORY_ENABLED")=="true"{cacheVersion=":personal-preview-trakt-watchlist-v2"}
  cache:=&catalog.RedisStore{URL:rt.Store.URL,Token:rt.Store.Token,Key:rt.Store.Key+cacheVersion}
  raw,e:=cache.Load(ctx);if e!=nil{return report}
  p:=recommendationPreview{}
@@ -140,7 +185,7 @@ func (rt Runtime) recommendationTick(ctx context.Context,mode string,now time.Ti
   var status string;p,status=rt.recommendationBuild(ctx,now);if status!="preview_ready"{report.Result=status;return report}
   encoded,e:=json.Marshal(p);if e!=nil{return report};ok,e:=cache.CAS(ctx,raw,string(encoded));if e!=nil||!ok{return report}
  }
- report.Seeds=p.Seeds;report.TraktWatches=p.TraktWatches;report.Candidates=p.Candidates;report.Rows=map[string]int{}
+ report.Seeds=p.Seeds;report.TraktWatches=p.TraktWatches;report.TraktWatchlist=p.TraktWatchlist;report.WatchlistSeeds=p.WatchlistSeeds;report.Candidates=p.Candidates;report.Rows=map[string]int{}
  for _,r:=range p.Rows{report.Rows[r.ID]=len(r.Items)}
  report.Result="preview_ready";if mode=="preview"{return report}
  result,installed:=rt.publishRecommendations(ctx,p)

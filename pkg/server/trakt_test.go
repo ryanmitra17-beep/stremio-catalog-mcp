@@ -2,6 +2,7 @@ package server
 
 import (
  "encoding/json"
+ "fmt"
  "testing"
  "time"
 )
@@ -32,4 +33,41 @@ func TestTraktRejectMalformedCiphertext(t *testing.T) {
    t.Fatalf("malformed ciphertext accepted")
   }
  }
+}
+
+func TestNormalizeTraktWatchlist(t *testing.T) {
+ var items []traktWatchlistItem
+ if e:=json.Unmarshal([]byte(`[
+ {"type":"movie","listed_at":"2027-01-01T12:00:00Z","movie":{"ids":{"imdb":"tt1234567"}},"notes":"private"},
+ {"type":"episode","listed_at":"2027-01-02T12:00:00Z","show":{"ids":{"imdb":"tt7654321"}},"episode":{"ids":{"imdb":"tt9999999"}}},
+ {"type":"show","listed_at":"2027-01-01T12:00:00Z","show":{"ids":{"imdb":"tt7654321"}}},
+ {"type":"season","listed_at":"2027-01-02T12:00:00Z","show":{"ids":{"imdb":"tt1111111"}}},
+ {"type":"movie","listed_at":"2027-01-02T12:00:00Z","movie":{"ids":{"imdb":null}}},
+ {"type":"movie","movie":{"ids":{"imdb":"tt2222222"}}}
+ ]`),&items);e!=nil{t.Fatal(e)}
+ r:=normalizeTraktWatchlist(items)
+ if len(r)!=3||r[0].ID!="tt1111111"||r[1].ID!="tt7654321"||r[1].Kind!="series"||r[2].Kind!="movie"{t.Fatalf("unexpected normalized watchlist: %+v",r)}
+}
+func TestWatchlistSeedLimitsAndHistoryPrecedence(t *testing.T){
+ now:=time.Date(2027,1,2,12,0,0,0,time.UTC)
+ watches:=[]recommendationSignal{};interests:=[]traktWatch{}
+ for i:=0;i<12;i++{
+  kind:="movie";if i%2==1{kind="series"}
+  watches=append(watches,recommendationSignal{ID:fmt.Sprintf("tt%07d",100+i),Kind:kind,Weight:0.8,At:now.Add(-time.Duration(i)*time.Hour)})
+ }
+ for i:=0;i<10;i++{
+  kind:="movie";if i%2==1{kind="series"}
+  interests=append(interests,traktWatch{fmt.Sprintf("tt%07d",200+i),kind,now.Add(-time.Duration(i)*time.Hour)})
+ }
+ interests=append(interests,traktWatch{watches[0].ID,"movie",now.Add(time.Hour)})
+ chosen:=chooseRecommendationSignals(watches,interests,now)
+ if len(chosen)!=12{t.Fatalf("want twelve, got %d",len(chosen))}
+ watched,listed:=0,0;seen:=map[string]bool{};byKind:=map[string]int{};liKind:=map[string]int{}
+ for _,x:=range chosen{
+  if seen[x.ID]{t.Fatal("duplicate seed")};seen[x.ID]=true;byKind[x.Kind]++
+  if x.Watchlist{listed++;liKind[x.Kind]++;if x.ID==watches[0].ID||x.Weight>0.301{t.Fatal("watchlist overwrote viewing or exceeded weight")}}else{watched++}
+ }
+ if watched!=8||listed!=4||liKind["movie"]!=2||liKind["series"]!=2||byKind["movie"]>7||byKind["series"]>7{t.Fatalf("wrong seed mix: %d %d",watched,listed)}
+ fallback:=chooseRecommendationSignals(watches,nil,now);if len(fallback)!=12{t.Fatal("empty watchlist changed original seed capacity")}
+ for _,x:=range fallback{if x.Watchlist{t.Fatal("phantom watchlist seed")}}
 }
