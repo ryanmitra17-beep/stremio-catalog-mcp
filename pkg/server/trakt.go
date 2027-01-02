@@ -94,12 +94,14 @@ func TraktHandler(w http.ResponseWriter,r *http.Request) {
  if r.URL.Query().Get("action")=="setup" {
   if r.Method==http.MethodGet{
    w.Header().Set("Content-Type","text/html; charset=utf-8")
-   io.WriteString(w,`<!doctype html><html lang="en"><meta charset="utf-8"><title>Connect Trakt</title><h1>Connect your private Trakt account</h1><p>Read-only viewing history for Personal Recommendations. Enter the private setup key configured in Vercel.</p><form method="post" action="/trakt/setup"><label>Setup key <input name="key" type="password" required autocomplete="off"></label><button name="intent" value="connect">Connect Trakt</button> <button name="intent" value="preview">Preview next episodes</button></form></html>`);return
+   io.WriteString(w,`<!doctype html><html lang="en"><meta charset="utf-8"><title>Connect Trakt</title><h1>Connect your private Trakt account</h1><p>Read-only viewing history for Personal Recommendations. Enter the private setup key configured in Vercel.</p><form method="post" action="/trakt/setup"><label>Setup key <input name="key" type="password" required autocomplete="off"></label><button name="intent" value="connect">Connect Trakt</button> <button name="intent" value="preview">Preview next episodes</button> <button name="intent" value="playback">Preview paused playback</button></form></html>`);return
   }
   if r.Method!=http.MethodPost{w.WriteHeader(405);return}
   r.Body=http.MaxBytesReader(w,r.Body,2048)
   if r.ParseForm()!=nil || subtle.ConstantTimeCompare([]byte(r.PostForm.Get("key")),[]byte(c.setupKey))!=1{http.Error(w,"Unauthorized",401);return}
   if r.PostForm.Get("intent")=="preview"{c.preview(w,ctx);return}
+  if r.PostForm.Get("intent")=="playback"{c.previewPlayback(w,ctx);return}
+  if r.PostForm.Get("intent")!="connect"{http.Error(w,"Unknown request",400);return}
   old,e:=c.tokenStore().Load(ctx);if e!=nil{http.Error(w,"Setup unavailable",503);return};if old!=""{http.Error(w,"Already connected; use a controlled reset to reconnect",409);return}
   state,e:=traktRandom();if e!=nil{http.Error(w,"Setup unavailable",503);return};verifier,e:=traktRandom();if e!=nil{http.Error(w,"Setup unavailable",503);return}
   enc,e:=c.seal([]byte(verifier));if e!=nil{http.Error(w,"Setup unavailable",503);return}
