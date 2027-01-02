@@ -163,6 +163,45 @@ func (c traktConfig) watched(ctx context.Context) ([]traktWatch,error) {
  return normalizeTraktWatched(movies,shows),nil
 }
 
+ // Watchlist is an intent signal, not a watched or playback record. The
+ // response may include private notes; decode only public media IDs and dates.
+ type traktWatchlistItem struct {
+  Type string `json:"type"`
+  Listed time.Time `json:"listed_at"`
+  Movie struct{IDs struct{IMDb string `json:"imdb"`} `json:"ids"`} `json:"movie"`
+  Show struct{IDs struct{IMDb string `json:"imdb"`} `json:"ids"`} `json:"show"`
+ }
+ func normalizeTraktWatchlist(items []traktWatchlistItem) []traktWatch {
+  unique:=map[string]traktWatch{}
+  for _,x:=range items{
+   var id,kind string
+   switch x.Type{
+   case "movie":id,kind=x.Movie.IDs.IMDb,"movie"
+   case "show","season","episode":id,kind=x.Show.IDs.IMDb,"series"
+   default:continue
+   }
+   if !catalog.ValidIMDbID(id)||x.Listed.IsZero(){continue}
+   if prev,ok:=unique[id];!ok||x.Listed.After(prev.At){unique[id]=traktWatch{id,kind,x.Listed}}
+  }
+  out:=make([]traktWatch,0,len(unique));for _,x:=range unique{out=append(out,x)}
+  sort.Slice(out,func(i,j int)bool{if out[i].At.Equal(out[j].At){return out[i].ID<out[j].ID};return out[i].At.After(out[j].At)})
+  return out
+ }
+ func (c traktConfig) watchlist(ctx context.Context) ([]traktWatch,error) {
+  access,e:=c.access(ctx);if e!=nil{return nil,e}
+  const pageSize=250
+  var all []traktWatchlistItem
+  // Bounded work: at most 500 entries across two pages. No list writes.
+  for page:=1;page<=2;page++{
+   var items []traktWatchlistItem
+   endpoint:=fmt.Sprintf("https://api.trakt.tv/sync/watchlist?page=%d&limit=%d",page,pageSize)
+   if e=c.request(ctx,"GET",endpoint,access,nil,&items);e!=nil{return nil,e}
+   all=append(all,items...)
+   if len(items)<pageSize{break}
+  }
+  return normalizeTraktWatchlist(all),nil
+ }
+
  // Preview up to five recently watched shows from Trakt's own episode-progress
  // endpoint. This never writes to Trakt or Stremio.
  func (c traktConfig) preview(w http.ResponseWriter,ctx context.Context) {
