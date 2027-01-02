@@ -13,6 +13,7 @@ import (
 
 // Handler exposes a stateless MCP endpoint as a Vercel Go Function.
 func Handler(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("resource") == "trakt-sync" { server.TraktPlaybackTickHandler(w,r); return }
 	if r.URL.Query().Get("resource") == "trakt" { server.TraktHandler(w,r); return }
 	if strings.HasPrefix(r.URL.Query().Get("resource"), "offline-") { server.OfflineHandler(w,r); return }
 	if r.URL.Query().Get("resource") == "recommendations" {

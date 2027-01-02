@@ -7,6 +7,10 @@
   },
   "rewrites": [
     {
+      "source": "/trakt/tick",
+      "destination": "/api/mcp?resource=trakt-sync"
+    },
+    {
       "source": "/trakt/setup",
       "destination": "/api/mcp?resource=trakt&action=setup"
     },
