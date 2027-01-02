@@ -7,6 +7,14 @@
   },
   "rewrites": [
     {
+      "source": "/trakt/setup",
+      "destination": "/api/mcp?resource=trakt&action=setup"
+    },
+    {
+      "source": "/trakt/callback",
+      "destination": "/api/mcp?resource=trakt&action=callback"
+    },
+    {
       "source": "/offline/open",
       "destination": "/api/mcp?resource=offline-page"
     },
