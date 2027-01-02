@@ -38,6 +38,7 @@ type traktPlayback struct {
  Percent float64
  PausedAt time.Time
  ApproxSeconds int
+ EstimatedDurationMS int64
 }
 
 func normalizeTraktPlayback(items []traktPlaybackItem, now time.Time) []traktPlayback {
@@ -68,6 +69,7 @@ func normalizeTraktPlayback(items []traktPlaybackItem, now time.Time) []traktPla
   }
   if runtime > 0 && runtime <= 600 {
    p.ApproxSeconds = int(math.Round(float64(runtime)*60*p.Percent/100))
+   p.EstimatedDurationMS = int64(runtime)*60000
   }
   previous, exists := latest[p.VideoID]
   if !exists || p.PausedAt.After(previous.PausedAt) {
