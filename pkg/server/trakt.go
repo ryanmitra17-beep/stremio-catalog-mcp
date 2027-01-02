@@ -11,6 +11,7 @@ import (
  "encoding/base64"
  "encoding/json"
  "errors"
+ "html"
  "io"
  "net/http"
  "net/url"
@@ -109,7 +110,7 @@ func TraktHandler(w http.ResponseWriter,r *http.Request) {
   http.SetCookie(w,&http.Cookie{Name:traktCookie,Value:state,Path:"/",Secure:true,HttpOnly:true,SameSite:http.SameSiteLaxMode,MaxAge:600})
   hash:=sha256.Sum256([]byte(verifier))
   q:=url.Values{"response_type":{"code"},"client_id":{c.clientID},"redirect_uri":{traktCallback},"state":{state},"code_challenge":{base64.RawURLEncoding.EncodeToString(hash[:])},"code_challenge_method":{"S256"}}
-  http.Redirect(w,r,"https://auth.trakt.tv/oauth/authorize?"+q.Encode(),http.StatusSeeOther);return
+  writeTraktConsentPage(w,q);return
  }
  if r.URL.Query().Get("action")!="callback"||r.Method!=http.MethodGet{http.NotFound(w,r);return}
  state,code:=r.URL.Query().Get("state"),r.URL.Query().Get("code")
@@ -178,4 +179,13 @@ func (c traktConfig) watched(ctx context.Context) ([]traktWatch,error) {
    count++;if count>=5{break}
   }
   if count==0{fmt.Fprintln(w,"No recent shows with verified IMDb IDs yet.")}
+ }
+
+ // Keep the password POST on the same origin. Some browsers block form
+ // redirects to another origin under the deliberately restrictive CSP.
+ // A normal hyperlink starts OAuth without forwarding the submitted password.
+ func writeTraktConsentPage(w http.ResponseWriter,q url.Values) {
+  w.Header().Set("Content-Type","text/html; charset=utf-8")
+  target:=html.EscapeString("https://auth.trakt.tv/oauth/authorize?"+q.Encode())
+  fmt.Fprintf(w,`<!doctype html><html lang="en"><meta charset="utf-8"><title>Authorize Trakt</title><h1>Ready to connect Trakt</h1><p>Your private setup key has been verified. Continue within 10 minutes to authorize viewing-history access.</p><p><a href="%s" rel="noreferrer">Continue to Trakt authorization</a></p><p>Do not share this link. If it expires, return to <a href="/trakt/setup">the setup page</a>.</p></html>`,target)
  }
